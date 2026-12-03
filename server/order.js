@@ -1,5 +1,17 @@
 "use strict";
 
+function documentCode(type, number, date) {
+  if (!number || !type) return "";
+  if (!["AF", "OS"].includes(type) || typeof number !== "string" || !/^\d{1,80}$/.test(number)) {
+    throw new Error("O número da AF ou OS deve conter apenas dígitos.");
+  }
+  if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      Number.isNaN(Date.parse(`${date}T00:00:00Z`)) || new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) {
+    throw new Error("A data do pedido é inválida. Corrija-a antes de alterar o status.");
+  }
+  return `${type}${number.replace(/^0+(?=\d)/, "")}.${date.slice(0, 4)}`;
+}
+
 function validateOrder(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Pedido inválido.");
   const text = (value, max, required = true) => {
@@ -42,14 +54,18 @@ function validateOrder(input) {
   if (!Number.isSafeInteger(Math.round(total * 100))) throw new Error("O valor total do pedido é muito alto.");
   const novos = input.novos_comentarios;
   if (!Array.isArray(novos) || novos.length > 100) throw new Error("Comentários inválidos.");
+  const tipoDocumento = input.tipo_documento === undefined ? "" : input.tipo_documento;
+  if (!["", "AF", "OS"].includes(tipoDocumento)) throw new Error("Selecione AF ou OS.");
+  const numeroDocumento = text(input.AF, 80, false);
+  if (numeroDocumento && !/^\d+$/.test(numeroDocumento)) throw new Error("O número da AF ou OS deve conter apenas dígitos.");
   return {
     fields: {
       data: date(input.data), data_entrega: date(input.data_entrega), descricao: text(input.descricao, 180),
-      fornecedor: text(input.fornecedor, 180), codigo_fornecedor: codigo, AF: text(input.AF, 80, false),
+      fornecedor: text(input.fornecedor, 180), codigo_fornecedor: codigo, AF: numeroDocumento, tipo_documento: tipoDocumento,
       itens, total, valor_entregue, valor_aberto: round(total - valor_entregue)
     },
     comments: novos.map((comment) => text(comment, 2000))
   };
 }
 
-module.exports = { validateOrder };
+module.exports = { validateOrder, documentCode };

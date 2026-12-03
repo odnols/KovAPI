@@ -13,7 +13,15 @@ async function connectDatabase() {
     const db = client.db(process.env.MONGODB_DB);
     await Promise.all([
       db.collection("orders").createIndex({ id: 1 }, { unique: true }),
+      db.collection("orders").createIndex({ tenderId: 1 }),
+      db.collection("orders").createIndex({ codigos_documento: 1 }, { unique: true, sparse: true }),
       db.collection("users").createIndex({ username: 1 }, { unique: true }),
+      db.collection("departments").createIndex({ id: 1 }, { unique: true }),
+      db.collection("departments").createIndex({ nameKey: 1 }, { unique: true }),
+      db.collection("units").createIndex({ id: 1 }, { unique: true }),
+      db.collection("catalogItems").createIndex({ id: 1 }, { unique: true }),
+      db.collection("tenders").createIndex({ id: 1 }, { unique: true }),
+      db.collection("users").createIndex({ departmentIds: 1 }),
       db.collection("invoices").createIndex({ orderId: 1 }),
       db.collection("sessions").createIndex({ tokenHash: 1 }, { unique: true }),
       db.collection("sessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
