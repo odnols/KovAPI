@@ -7,7 +7,7 @@ API Node.js para o site Kova, com MongoDB. Este projeto é independente do site 
 1. Instale Node.js 20 ou superior e execute `npm install` nesta pasta.
 2. Crie um banco MongoDB vazio no Atlas ou em um replica set, necessário para as transações de departamentos e notas fiscais, e configure a rede e um usuário de banco com as permissões necessárias. Não compartilhe nem publique a URI.
 3. Copie `.env.example` para `.env` e preencha `MONGODB_URI`, `MONGODB_DB` e `ALLOWED_ORIGINS`. Informe origens completas do site, separadas por vírgula e sem caminhos ou barra final, por exemplo `https://usuario.github.io`. Para desenvolvimento, sirva o site por HTTP e inclua sua origem, por exemplo `http://localhost:5500`.
-4. Execute `npm start` nesta pasta. A API cria os índices necessários na inicialização; erros de conexão impedem a inicialização.
+4. Execute `npm start` nesta pasta. A API abre a porta imediatamente e responde HTTP 503 enquanto conecta ao banco e cria os índices necessários. Se a conexão ou a criação dos índices falhar, registra o erro e encerra o processo.
 5. Em produção, configure as mesmas variáveis no provedor de hospedagem da API. Use HTTPS e configure `TRUST_PROXY` com a quantidade exata de proxies confiáveis entre o cliente e a API; deixe `0` se a API receber conexões diretamente.
 6. No projeto do site, configure `window.API_BASE_URL` em `config/config.js` com a URL HTTPS pública da API, sem barra final. Não inclua credenciais nesse arquivo.
 

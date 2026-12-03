@@ -1,5 +1,6 @@
 "use strict";
 
+const http = require("node:http");
 const { connectDatabase } = require("./db");
 const { createApp } = require("./app");
 
@@ -11,11 +12,44 @@ async function main() {
   })) throw new Error("Configure ALLOWED_ORIGINS com origens HTTP(S) explícitas.");
   const proxy = Number(process.env.TRUST_PROXY || 0);
   if (!Number.isInteger(proxy) || proxy < 0) throw new Error("TRUST_PROXY deve ser um número inteiro não negativo.");
-  const { client, db } = await connectDatabase();
-  const server = createApp(db, origins, proxy).listen(process.env.PORT || 3000, () => console.log("API iniciada."));
-  server.on("error", async (error) => { console.error("Falha ao iniciar a API:", error); await client.close(); process.exitCode = 1; });
+
+  let app;
+  let client;
+  let stopping = false;
+  const server = http.createServer((req, res) => {
+    if (app) return app(req, res);
+    res.writeHead(503, { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "5" });
+    res.end(JSON.stringify({ error: "API em inicialização." }));
+  });
+  async function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    await new Promise((resolve) => server.close(resolve));
+    if (client) await client.close();
+  }
+  server.on("error", (error) => {
+    console.error("Falha ao iniciar a API:", error.message);
+    process.exitCode = 1;
+    shutdown().catch((shutdownError) => console.error("Falha ao encerrar a API:", shutdownError.message));
+  });
   for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.once(signal, () => server.close(async () => { await client.close(); process.exit(0); }));
+    process.once(signal, () => {
+      shutdown().catch((error) => { console.error("Falha ao encerrar a API:", error.message); process.exitCode = 1; });
+    });
+  }
+  server.listen(process.env.PORT || 3000);
+  try {
+    const connection = await connectDatabase();
+    client = connection.client;
+    if (stopping) {
+      await client.close();
+      return;
+    }
+    app = createApp(connection.db, origins, proxy);
+    console.log("API iniciada.");
+  } catch (error) {
+    await shutdown();
+    throw error;
   }
 }
 
