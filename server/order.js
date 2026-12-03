@@ -1,0 +1,55 @@
+"use strict";
+
+function validateOrder(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Pedido inválido.");
+  const text = (value, max, required = true) => {
+    if (typeof value !== "string" || value.trim().length > max || (required && !value.trim())) {
+      throw new Error("Verifique os campos do pedido.");
+    }
+    return value.trim();
+  };
+  const date = (value) => {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) ||
+      Number.isNaN(Date.parse(`${value}T00:00:00Z`)) ||
+      new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) !== value) {
+      throw new Error("Informe datas válidas.");
+    }
+    return value;
+  };
+  const codigo = text(input.codigo_fornecedor, 16);
+  if (!/^[0-9a-f]{16}$/.test(codigo)) throw new Error("Código de fornecedor inválido.");
+  if (!Array.isArray(input.itens) || !input.itens.length || input.itens.length > 500) {
+    throw new Error("Informe entre 1 e 500 itens.");
+  }
+  const round = (value) => Number(value.toFixed(2));
+  const itens = input.itens.map((item, index) => {
+    if (!item || typeof item !== "object") throw new Error("Item inválido.");
+    const { quantidade, quantidade_entregue, valor_unitario } = item;
+    if (![quantidade, quantidade_entregue, valor_unitario].every((n) => typeof n === "number" && Number.isFinite(n)) ||
+      quantidade <= 0 || quantidade > 1e9 || quantidade_entregue < 0 || quantidade_entregue > quantidade ||
+      valor_unitario < 0 || valor_unitario > 1e9) {
+      throw new Error("Verifique as quantidades e os valores dos itens.");
+    }
+    const valor_total = round(quantidade * valor_unitario);
+    const valor_entregue = round(quantidade_entregue * valor_unitario);
+    return {
+      codigo: index + 1, descricao: text(item.descricao, 200), quantidade, quantidade_entregue,
+      valor_unitario, valor_total, valor_entregue, valor_aberto: round(valor_total - valor_entregue)
+    };
+  });
+  const total = round(itens.reduce((sum, item) => sum + item.valor_total, 0));
+  const valor_entregue = round(itens.reduce((sum, item) => sum + item.valor_entregue, 0));
+  if (!Number.isSafeInteger(Math.round(total * 100))) throw new Error("O valor total do pedido é muito alto.");
+  const novos = input.novos_comentarios;
+  if (!Array.isArray(novos) || novos.length > 100) throw new Error("Comentários inválidos.");
+  return {
+    fields: {
+      data: date(input.data), data_entrega: date(input.data_entrega), descricao: text(input.descricao, 180),
+      fornecedor: text(input.fornecedor, 180), codigo_fornecedor: codigo, AF: text(input.AF, 80, false),
+      itens, total, valor_entregue, valor_aberto: round(total - valor_entregue)
+    },
+    comments: novos.map((comment) => text(comment, 2000))
+  };
+}
+
+module.exports = { validateOrder };
