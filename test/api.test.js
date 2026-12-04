@@ -297,6 +297,67 @@ test("exclui somente licitações sem pedidos e exige permissão de comprador", 
   assert.equal(records.suppliers.length, 1);
 });
 
+test("descrições longas de pregão são importadas e disponibilizadas com nome abreviado", async (t) => {
+  const { request, token, records } = await setup(t);
+  const description = `${"A".repeat(99)}\n${"A".repeat(1900)}`;
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Pregão");
+  sheet.getCell("B1").value = "Pregão longo";
+  sheet.getCell("B2").value = "101/2026";
+  sheet.getRow(4).values = headers;
+  sheet.getRow(5).values = [1, 1, description, "un", 2, null, "", "", ""];
+  const form = async () => {
+    const data = new FormData();
+    data.append("type", "pregoes");
+    data.append("file", new Blob([await workbook.xlsx.writeBuffer()]), "pregao.xlsx");
+    return data;
+  };
+  let response = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() });
+  assert.equal(response.status, 200);
+  const preview = await response.json();
+  assert.equal(preview.items[0].description, description);
+  response = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "pregoes", ...preview, expiresOn: "2099-12-31" } });
+  assert.equal(response.status, 201);
+  const product = records.catalogItems.find((item) => item.description === description);
+  assert.equal(product.name, description.replace(/\s+/g, " ").slice(0, 100).trimEnd());
+  assert.equal(product.description.length, 2000);
+  sheet.getCell("C5").value = description + "A";
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
+  records.catalogItems[0].description = description;
+  const available = await (await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: token("1") })).json();
+  assert.equal(available[0].description, "Item");
+  assert.equal(available[0].fullDescription, description);
+});
+
+test("cadastro manual e importação de itens respeitam limites de nome e descrição", async (t) => {
+  const { request, token } = await setup(t);
+  const item = { name: "N".repeat(100), abbreviation: "Nome", unitId: "unit", description: `${"D".repeat(999)}\n${"D".repeat(1000)}` };
+  const create = (body) => request("/api/catalog-items", { method: "POST", token: token("1"), body });
+  let response = await create(item);
+  assert.equal(response.status, 201);
+  const saved = await response.json();
+  assert.equal(saved.description, item.description);
+  assert.equal((await create({ ...item, name: item.name + "N" })).status, 400);
+  assert.equal((await create({ ...item, description: item.description + "D" })).status, 400);
+  assert.equal((await request(`/api/catalog-items/${saved.id}`, { method: "PATCH", token: token("2"), body: item })).status, 200);
+  assert.equal((await request(`/api/catalog-items/${saved.id}`, { method: "PATCH", token: token("2"), body: { ...item, name: item.name + "N" } })).status, 400);
+  const record = { shortName: item.name, description: item.description, unit: "un" };
+  const importItems = (entry) => request("/api/imports", { method: "POST", token: token("2"), body: { type: "itens", items: [entry] } });
+  assert.equal((await importItems(record)).status, 201);
+  assert.equal((await importItems({ ...record, shortName: record.shortName + "N" })).status, 400);
+  assert.equal((await importItems({ ...record, description: record.description + "D" })).status, 400);
+});
+
+test("importação aceita 200 descrições completas sem exceder limite do corpo JSON", async (t) => {
+  const { request, token } = await setup(t);
+  const items = Array.from({ length: 200 }, (_, index) => ({
+    shortName: `Item ${index}`, description: `${index} ${"D".repeat(1996)}`, unit: "un"
+  }));
+  const response = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "itens", items } });
+  assert.equal(response.status, 201);
+  assert.equal((await response.json()).items, 200);
+});
+
 test("importa fornecedores e itens de planilhas sem sobrescrever cadastros existentes", async (t) => {
   const { request, token, records } = await setup(t);
   const workbook = new ExcelJS.Workbook();

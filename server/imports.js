@@ -9,11 +9,12 @@ const { extractTenderWorkbook, extractCatalogWorkbook } = require("./excel-impor
 const { expirationDate } = require("./tender-date");
 
 const key = (value) => value.trim().replace(/\s+/g, " ").toLocaleLowerCase("pt-BR");
-const text = (value, label, max) => {
+const text = (value, label, max, preserveWhitespace = false) => {
   if (typeof value !== "string" || value.trim().length < 1 || value.trim().length > max) {
     throw fail(400, `Informe ${label} com até ${max} caracteres.`);
   }
-  return value.trim().replace(/\s+/g, " ");
+  const trimmed = value.trim();
+  return preserveWhitespace ? trimmed : trimmed.replace(/\s+/g, " ");
 };
 
 function validateImport(body, preview = false) {
@@ -40,11 +41,11 @@ function validateImport(body, preview = false) {
       }
     }
     if (type !== "fornecedores") {
-      record.description = text(item.description, "a descrição do item", 300);
+      record.description = text(item.description, "a descrição do item", 2000, true);
       if (record.description.length < 2) throw fail(400, "A descrição do item deve ter pelo menos dois caracteres.");
       record.unit = text(item.unit, "a unidade", 20);
       if (type === "itens" && item.shortName !== undefined && item.shortName !== "") {
-        record.shortName = text(item.shortName, "o nome abreviado", 120);
+        record.shortName = text(item.shortName, "o nome abreviado", 100);
         if (record.shortName.length < 2) throw fail(400, "O nome abreviado deve ter pelo menos dois caracteres.");
       }
     }
@@ -134,7 +135,7 @@ function mountImports(app, db, authenticate, allow, wrap) {
             if (matches.length > 1) throw fail(409, "Há mais de um item correspondente à mesma descrição e unidade.");
             product = matches[0];
             if (!product) {
-              const shortName = record.shortName || record.description.slice(0, 120);
+              const shortName = record.shortName || record.description.replace(/\s+/g, " ").slice(0, 100).trimEnd();
               product = { id: crypto.randomUUID(), name: shortName, abbreviation: shortName.slice(0, 20),
                 description: record.description, unitId: unit.id, unit: unit.name };
               await db.collection("catalogItems").insertOne(product, { session });

@@ -12,9 +12,9 @@ const quantity = (value, allowZero = false) => {
   }
   return Math.round(scaled);
 };
-const name = (value) => {
-  if (typeof value !== "string" || value.trim().length < 2 || value.trim().length > 120) {
-    throw fail(400, "Informe um nome com 2 a 120 caracteres.");
+const name = (value, max = 120) => {
+  if (typeof value !== "string" || value.trim().length < 2 || value.trim().length > max) {
+    throw fail(400, `Informe um nome com 2 a ${max} caracteres.`);
   }
   return value.trim().replace(/\s+/g, " ");
 };
@@ -24,11 +24,12 @@ const abbreviation = (value) => {
   }
   return value.trim().replace(/\s+/g, " ");
 };
-const description = (value) => {
-  if (typeof value !== "string" || value.trim().length > 300) {
-    throw fail(400, "Informe uma descrição com até 300 caracteres.");
+const description = (value, max = 300, preserveWhitespace = false) => {
+  if (typeof value !== "string" || value.trim().length > max) {
+    throw fail(400, `Informe uma descrição com até ${max} caracteres.`);
   }
-  return value.trim().replace(/\s+/g, " ");
+  const trimmed = value.trim();
+  return preserveWhitespace ? trimmed : trimmed.replace(/\s+/g, " ");
 };
 
 function catalog(db) {
@@ -241,8 +242,8 @@ function catalog(db) {
       const unit = await units.findOne({ id: req.body?.unitId });
       if (!unit) throw fail(400, "Selecione uma unidade de medida cadastrada.");
       const abbr = abbreviation(req.body?.abbreviation || "");
-      const desc = description(req.body?.description || "");
-      const item = { id: crypto.randomUUID(), name: name(req.body?.name), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name };
+      const desc = description(req.body?.description || "", 2000, true);
+      const item = { id: crypto.randomUUID(), name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name };
       await items.insertOne(item);
       delete item._id;
       res.status(201).json(item);
@@ -251,8 +252,8 @@ function catalog(db) {
       const unit = await units.findOne({ id: req.body?.unitId });
       if (!unit) throw fail(400, "Selecione uma unidade de medida cadastrada.");
       const abbr = abbreviation(req.body?.abbreviation || "");
-      const desc = description(req.body?.description || "");
-      const fields = { name: name(req.body?.name), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name };
+      const desc = description(req.body?.description || "", 2000, true);
+      const fields = { name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name };
       const item = await items.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { returnDocument: "after" });
       if (!item) throw fail(404, "Item não encontrado.");
       delete item._id;
@@ -292,9 +293,15 @@ function catalog(db) {
       if (!tender) throw fail(404, "Licitação não encontrada.");
       if (tender.incompleta) throw fail(409, "Distribua os limites de todos os itens antes de usar este pregão.");
       const used = await usage(tender.id);
+      const permittedEntries = tender.items.filter((entry) =>
+        entry.supplierId && entry.allocations.some((allocation) => allocation.departmentId === departmentId));
+      const products = await items.find({ id: { $in: permittedEntries.map((entry) => entry.itemId) } },
+        { projection: { _id: 0, id: 1, description: 1 } }).toArray();
+      const descriptions = new Map(products.map((item) => [item.id, item.description]));
       res.json(tender.items.flatMap((entry) => {
         const allocation = entry.allocations.find((candidate) => candidate.departmentId === departmentId);
-        return allocation && entry.supplierId ? [{ id: entry.id || entry.itemId, itemId: entry.itemId, description: entry.description, unit: entry.unit,
+        return allocation && entry.supplierId ? [{ id: entry.id || entry.itemId, itemId: entry.itemId, description: entry.description,
+          fullDescription: descriptions.get(entry.itemId) || "", unit: entry.unit,
           lot: entry.lot, number: entry.number, supplierId: entry.supplierId, supplierName: entry.supplierName,
           supplierCode: entry.supplierCode, price: entry.price, ...(entry.brand ? { brand: entry.brand } : {}),
           available: (allocation.limit - (used.get(`${departmentId}:${entry.id || entry.itemId}`) || 0)) / 1000 }] : [];

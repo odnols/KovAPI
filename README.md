@@ -56,6 +56,8 @@ Compradores podem enviar `POST /api/imports/preview` em multipart com `type` e `
 
 As células de texto podem conter formatação parcial; fórmulas continuam sendo recusadas. Identificação e número do pregão são lidos de B1 e B2 e enviados na confirmação.
 
+Itens aceitam nome abreviado de até 100 caracteres e descrição completa de até 2000. Na importação de pregões, itens novos recebem como nome os primeiros 100 caracteres da descrição; cadastros existentes não são alterados. A disponibilidade da licitação inclui `fullDescription` do item cadastrado para consulta na criação do pedido.
+
 `GET /api/tenders/summary` lista os pregões e datas para solicitadores e compradores. Novos pedidos são recusados a partir da data de expiração, inclusive, ou quando a data não está cadastrada. Pedidos existentes continuam editáveis. A data atual usa o fuso `America/Sao_Paulo`.
 
 Dispensas usam `POST /api/exemptions` em multipart, com o campo JSON `order` e os PDFs `termo`, `reserva` e `demanda` obrigatórios (até 5 MB cada). A criação e os documentos são persistidos em transação. As rotas `/api/exemptions/:id/documents` e `/api/exemptions/:id/documents/:type` exigem comprador ou solicitador do departamento. Um comprador decide em `PATCH /api/exemptions/:id/decision` (`versao` e `decision`: `aprovado` ou `indeferido`); não é possível reabrir uma dispensa indeferida.

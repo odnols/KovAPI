@@ -32,6 +32,11 @@ test("não aceita dados ausentes, linhas ignoradas ou valores divergentes", () =
   assert.throws(() => parseHomologation(sample + "\nR$ 1,00 R$ 2,00"), /identificar o número/);
 });
 
+test("aceita descrições de até 2000 caracteres em PDFs reconhecidos", () => {
+  assert.equal(parseHomologation(sample.replace("BLOCO COM 50 FOLHAS", "A".repeat(2000))).items[0].description.length, 2000);
+  assert.throws(() => parseHomologation(sample.replace("BLOCO COM 50 FOLHAS", "A".repeat(2001))), /descrição/);
+});
+
 test("reconhece lote indicado e lote em coluna", () => {
   const withLot = sample.replace("ITEM DESCRICAO", "LOTE 3\nITEM DESCRICAO");
   assert.deepEqual(parseHomologation(withLot).items.map((item) => item.lot), [3, 3]);

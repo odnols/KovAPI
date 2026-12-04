@@ -24,7 +24,7 @@ function parseHomologation(text) {
       const start = previous;
       const segment = block.slice(start, pair.index);
       previous = pair.index + pair[0].length;
-      if (segment.length > 2000) throw fail(400, "Uma linha do PDF é muito grande para ser conferida.");
+      if (segment.length > 4000) throw fail(400, "Uma linha do PDF é muito grande para ser conferida.");
       const row = (lotColumn ? /(?:^|\n)\s*(\d+)\s+(\d+)\s+/ : /(?:^|\n)\s*(\d+)\s+/).exec(segment);
       if (!row) throw fail(400, "Não foi possível identificar o número de um item no PDF.");
       const itemNumber = row[lotColumn ? 2 : 1];
@@ -42,7 +42,7 @@ function parseHomologation(text) {
         throw fail(400, `Não foi possível conferir o valor total do item ${itemNumber}.`);
       }
       const description = normalize(prefix.slice(0, candidate.index));
-      if (description.length < 2 || description.length > 300 || /\bp[aá]gina\b/i.test(description)) {
+      if (description.length < 2 || description.length > 2000 || /\bp[aá]gina\b/i.test(description)) {
         throw fail(400, `Não foi possível conferir a descrição do item ${itemNumber}.`);
       }
       const lot = lots.filter((entry) => entry.index < start + row.index).at(-1);
