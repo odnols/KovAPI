@@ -59,11 +59,19 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
         seen.add(raw.catalogItemId);
         const catalogItem = await db.collection("catalogItems").findOne({ id: raw.catalogItemId }, { session });
         if (!catalogItem) throw fail(400, "Um item do catálogo não está mais disponível.");
+        const optionalItemText = (value) => {
+          if (value === undefined) return undefined;
+          if (typeof value !== "string" || value.trim().length > 80) throw fail(400, "Lote e número do item devem ter até 80 caracteres.");
+          return value.trim();
+        };
+        const lot = optionalItemText(raw.lote);
+        const number = optionalItemText(raw.numero);
         if (item.quantidade_entregue !== 0 || Math.abs(item.quantidade * 1000 - Math.round(item.quantidade * 1000)) > 1e-6 ||
             Math.abs(item.valor_unitario * 100 - Math.round(item.valor_unitario * 100)) > 1e-6) {
           throw fail(400, "Informe quantidades com até três casas e preços com até duas casas decimais.");
         }
-        Object.assign(item, { catalogItemId: catalogItem.id, descricao: catalogItem.name, unidade: catalogItem.unit });
+        Object.assign(item, { catalogItemId: catalogItem.id, descricao: catalogItem.name, unidade: catalogItem.unit,
+          ...(lot === undefined ? {} : { lote: lot }), ...(number === undefined ? {} : { numero: number }) });
       }
       const record = {
         ...validated.fields, ...recalculateOrder(validated.fields.itens), id: await counter(session),

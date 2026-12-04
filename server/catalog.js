@@ -1,7 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { fail, transaction, reserveDepartments } = require("./departments");
+const { fail, transaction, reserveDepartments, validateDepartmentIds } = require("./departments");
 const { expirationDate, isExpirationDate, today } = require("./tender-date");
 
 const quantity = (value, allowZero = false) => {
@@ -77,6 +77,10 @@ function catalog(db) {
     const departments = new Set();
     const entries = [];
     const existing = existingId ? await tenders.findOne({ id: existingId }, { session }) : null;
+    const rawDepartmentIds = body?.departmentIds === undefined ? existing?.departmentIds || [] : body.departmentIds;
+    const departmentIds = Array.isArray(rawDepartmentIds) && rawDepartmentIds.length === 0
+      ? [] : validateDepartmentIds(rawDepartmentIds);
+    departmentIds.forEach((id) => departments.add(id));
     if (body?.limitsByDepartment !== undefined && typeof body.limitsByDepartment !== "boolean") {
       throw fail(400, "Informe uma modalidade válida de limites por departamento.");
     }
@@ -161,15 +165,26 @@ function catalog(db) {
         }
       }
     }
-    return { name: title, expiresOn, items: entries, limitsByDepartment,
+    return { name: title, expiresOn, items: entries, limitsByDepartment, departmentIds,
       incompleta: limitsByDepartment && entries.some((entry) => entry.supplierId && !entry.allocations.length) };
   };
   const isIncomplete = (tender) => tender.limitsByDepartment === true && tender.incompleta;
   const canCreateOrders = (tender) => isExpirationDate(tender.expiresOn) && tender.expiresOn > today() && !isIncomplete(tender);
+  const allowedDepartments = (tender) => Array.isArray(tender.departmentIds) && tender.departmentIds.length
+    ? tender.departmentIds : null;
+  const departmentHasTenderAccess = (tender, departmentId) => {
+    const allowed = allowedDepartments(tender);
+    return !allowed || allowed.includes(departmentId);
+  };
+  const matchingTenderDepartments = (tender, departmentIds) => {
+    const allowed = allowedDepartments(tender);
+    return allowed ? departmentIds.filter((id) => allowed.includes(id)) : departmentIds;
+  };
   const publicTender = (tender) => ({
     id: tender.id, name: tender.name, ...(tender.number ? { number: tender.number } : {}),
     ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}),
     limitsByDepartment: tender.limitsByDepartment === true,
+    departmentIds: tender.departmentIds || [],
     canCreateOrders: canCreateOrders(tender),
     ...(isIncomplete(tender) ? { incompleta: true } : {}),
     items: tender.items.map((entry) => ({
@@ -192,6 +207,9 @@ function catalog(db) {
       throw fail(409, isExpirationDate(tender.expiresOn) ? "A licitação está expirada." : "A licitação não possui data de expiração válida.");
     }
     if (isIncomplete(tender)) throw fail(409, "Distribua os limites de todos os itens antes de usar este pregão.");
+    if (!previous && !departmentHasTenderAccess(tender, departmentId)) {
+      throw fail(403, "Este departamento não possui acesso ao pregão.");
+    }
     await reserveDepartments(db, [departmentId], session);
     const department = await db.collection("departments").findOne({ id: departmentId }, { session });
     if (!department) throw fail(400, "Departamento não encontrado.");
@@ -291,28 +309,47 @@ function catalog(db) {
     }));
     app.get("/api/tenders/summary", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray();
-      res.json({ today: today(), tenders: all.map((tender) => ({
+      const requester = req.session.role === "solicitador";
+      const visible = all.filter((tender) => !requester ||
+        matchingTenderDepartments(tender, req.session.departmentIds || []).length);
+      res.json({ today: today(), tenders: visible.map((tender) => {
+        const permittedDepartments = requester
+          ? matchingTenderDepartments(tender, req.session.departmentIds || []) : [];
+        return {
         id: tender.id, name: tender.name, ...(tender.number ? { number: tender.number } : {}),
         ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}), ...(isIncomplete(tender) ? { incompleta: true } : {}),
         canCreateOrders: canCreateOrders(tender) && tender.items.some((item) => item.supplierId &&
           (tender.limitsByDepartment === true
-            ? item.allocations.some((allocation) => req.session.role !== "solicitador" || req.session.departmentIds.includes(allocation.departmentId))
-            : req.session.role !== "solicitador" || req.session.departmentIds.length > 0))
-      })) });
+            ? item.allocations.some((allocation) => !requester || permittedDepartments.includes(allocation.departmentId))
+            : !requester || permittedDepartments.length > 0))
+        };
+      }) });
     }));
     app.get("/api/tenders", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ _id: -1 }).toArray();
       const permitted = req.session.role === "solicitador" ? req.session.departmentIds : null;
-      res.json(all.filter((tender) => !permitted || !isIncomplete(tender)).map(publicTender).map((tender) => permitted ? {
-        ...tender,
-        items: tender.items.map((item) => ({
-          ...item, allocations: item.allocations.filter((allocation) => permitted.includes(allocation.departmentId))
-        })).filter((item) => tender.limitsByDepartment ? item.allocations.length : permitted.length && item.supplierId)
-      } : tender).filter((tender) => tender.items.length));
+      const visible = all.filter((tender) => !permitted ||
+        (matchingTenderDepartments(tender, permitted).length > 0 && !isIncomplete(tender)));
+      res.json(visible.map((tender) => {
+        const result = publicTender(tender);
+        if (!permitted) return result;
+        const departments = matchingTenderDepartments(tender, permitted);
+        return {
+          ...result,
+          departmentIds: allowedDepartments(tender) ? departments : [],
+          items: result.items.map((item) => ({
+            ...item, allocations: item.allocations.filter((allocation) => departments.includes(allocation.departmentId))
+          })).filter((item) => tender.limitsByDepartment ? item.allocations.length : departments.length && item.supplierId)
+        };
+      }).filter((tender) => tender.items.length));
     }));
     app.get("/api/tenders/:id/items", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const tender = await tenders.findOne({ id: req.params.id });
       if (!tender) throw fail(404, "Licitação não encontrada.");
+      if (req.session.role === "solicitador" &&
+          !matchingTenderDepartments(tender, req.session.departmentIds || []).length) {
+        throw fail(403, "Seu departamento não possui acesso ao pregão.");
+      }
       const products = await items.find({ id: { $in: tender.items.map((entry) => entry.itemId) } },
         { projection: { _id: 0, id: 1, description: 1 } }).toArray();
       const descriptions = new Map(products.map((item) => [item.id, item.description]));
@@ -333,6 +370,9 @@ function catalog(db) {
       }
       const tender = await tenders.findOne({ id: req.params.id });
       if (!tender) throw fail(404, "Licitação não encontrada.");
+      if (req.session.role === "solicitador" && !departmentHasTenderAccess(tender, departmentId)) {
+        throw fail(403, "Este departamento não possui acesso ao pregão.");
+      }
       if (isIncomplete(tender)) throw fail(409, "Distribua os limites de todos os itens antes de usar este pregão.");
       const used = await usage(tender.id);
       const permittedEntries = tender.items.filter((entry) =>

@@ -197,7 +197,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       if (await users.findOne({ departmentIds: item.id }, { session })) {
         throw fail(409, "Não é possível excluir um departamento vinculado a usuários.");
       }
-      if (await db.collection("tenders").findOne({ limitsByDepartment: true, "items.allocations.departmentId": item.id }, { session })) {
+      if (await db.collection("tenders").findOne({ departmentIds: item.id }, { session }) ||
+          await db.collection("tenders").findOne({ limitsByDepartment: true, "items.allocations.departmentId": item.id }, { session })) {
         throw fail(409, "Não é possível excluir um departamento vinculado a uma licitação.");
       }
       if (await orders.findOne({ departmentId: item.id }, { session })) {
@@ -460,6 +461,9 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     const body = req.body || {};
     if (typeof body.tenderId !== "string" || !Array.isArray(body.itens) || !body.itens.length || body.itens.length > 500) {
       return res.status(400).json({ error: "Informe a licitação e os itens do pedido." });
+    }
+    if (body.itens.some((item) => !Number.isSafeInteger(item?.quantidade))) {
+      return res.status(400).json({ error: "Informe quantidades inteiras para os itens do pregão." });
     }
     const created = await transaction(db, async (session) => {
       const tender = await db.collection("tenders").findOne({ id: body.tenderId }, { session });

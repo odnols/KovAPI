@@ -96,6 +96,16 @@ function fakeDatabase() {
         items.push({ ...item, _id });
         return { insertedId: _id };
       },
+      async insertMany(entries) {
+        const insertedIds = {};
+        entries.forEach((item, index) => {
+          checkCodes(null, item.codigos_documento);
+          const _id = new ObjectId();
+          items.push({ ...item, _id });
+          insertedIds[index] = _id;
+        });
+        return { insertedCount: entries.length, insertedIds };
+      },
       async deleteOne(query) {
         const index = items.findIndex((item) => matches(item, query));
         if (index >= 0) items.splice(index, 1);
@@ -375,7 +385,7 @@ test("exclui somente licitações sem pedidos e exige permissão de comprador", 
 
 test("descrições longas de pregão são importadas e disponibilizadas com nome abreviado", async (t) => {
   const { request, token, records } = await setup(t);
-  const description = `${"Produto com embalagem ".repeat(5)}${"A".repeat(1800)}`;
+  const description = `${"Produto com embalagem ".repeat(5)}${"A".repeat(1890)}`;
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("Pregão");
   sheet.getCell("B1").value = "Pregão longo";
@@ -396,6 +406,7 @@ test("descrições longas de pregão são importadas e disponibilizadas com nome
   assert.equal(response.status, 201);
   const product = records.catalogItems.find((item) => item.description === description);
   assert.equal(product.name, "Produto com embalagem Produto com embalagem Produto com embalagem Produto com embalagem Produto com");
+  assert.equal(product.description, description);
   assert.equal(product.description.length, 2000);
   sheet.getCell("C5").value = description + "A";
   assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
@@ -677,6 +688,43 @@ test("notificações mantêm contagem completa e não permitem acompanhar pedido
   assert.equal(next.events.filter((entry) => !entry.read).length, 100);
 });
 
+test("pedidos de pregão exigem quantidades inteiras e agrupam itens por fornecedor", async (t) => {
+  const { request, token, records } = await setup(t);
+  const tender = records.tenders[0];
+  const firstItem = tender.items[0];
+  const secondCode = "b".repeat(16);
+  records.suppliers.push({ id: "supplier2", name: "Outro fornecedor", code: secondCode });
+  records.catalogItems.push({ id: "item2", name: "Outro item", unit: "un", unitId: "unit" });
+  tender.items.push({
+    ...firstItem, id: "item2", itemId: "item2", description: "Outro item", number: 2,
+    supplierId: "supplier2", supplierName: "Outro fornecedor", supplierCode: secondCode, price: 4
+  });
+  const order = {
+    data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Pregão", tipo_documento: "AF",
+    tenderId: tender.id, departmentId: departmentC, deliveryLocationId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    novos_comentarios: [],
+    itens: [
+      { tenderItemId: firstItem.id, catalogItemId: firstItem.itemId, descricao: firstItem.description,
+        quantidade: 2, quantidade_entregue: 0, valor_unitario: firstItem.price },
+      { tenderItemId: "item2", catalogItemId: "item2", descricao: "Outro item",
+        quantidade: 3, quantidade_entregue: 0, valor_unitario: 4 }
+    ]
+  };
+  const fractional = { ...order, itens: [{ ...order.itens[0], quantidade: 1.5 }] };
+  const rejected = await request("/api/order-groups", { method: "POST", token: token("1"), body: fractional });
+  assert.equal(rejected.status, 400);
+  assert.match((await rejected.json()).error, /quantidades inteiras/i);
+
+  const response = await request("/api/order-groups", { method: "POST", token: token("1"), body: order });
+  const created = await response.json();
+  assert.equal(response.status, 201, created.error);
+  assert.equal(created.pedidoPai, true);
+  assert.equal(created.subPedidosDetalhes.length, 2);
+  assert.deepEqual(created.subPedidosDetalhes.map((child) => [child.fornecedor, child.itens[0].quantidade]), [
+    ["Loja", 2], ["Outro fornecedor", 3]
+  ]);
+});
+
 test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isoladas", async (t) => {
   const { request, token, records } = await setup(t);
   const location = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
@@ -688,7 +736,8 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   const input = {
     data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa", departmentId: departmentC,
     deliveryLocationId: location, novos_comentarios: [],
-    itens: ["item", "item2"].map((id) => ({ catalogItemId: id, descricao: "Item",
+    itens: ["item", "item2"].map((id, index) => ({ catalogItemId: id, descricao: "Item",
+      lote: `Lote ${index + 1}`, numero: String(index + 1),
       quantidade: 2, quantidade_entregue: 0, valor_unitario: 3 }))
   };
   const form = (omit) => {
@@ -707,6 +756,7 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   assert.equal(createdResponse.status, 201);
   const created = await createdResponse.json();
   assert.equal(created.status, "pendente");
+  assert.deepEqual(created.itens.map(({ lote, numero }) => [lote, numero]), [["Lote 1", "1"], ["Lote 2", "2"]]);
   assert.equal((await request(`/api/exemptions/${created.id}/documents`, { token: token("4") })).status, 404);
   assert.equal((await request(`/api/exemptions/${created.id}/documents`, { token: token("3") })).status, 403);
   assert.equal((await (await request(`/api/exemptions/${created.id}/documents`, { token: token("1") })).json()).length, 3);
@@ -878,6 +928,53 @@ test("licitação distingue produtos repetidos e exige vencedor e preço no pedi
   const availability = await (await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: requester })).json();
   assert.deepEqual(availability.map((item) => item.available), [10, 15]);
   assert.deepEqual(availability.map((item) => item.brand), ["Marca A editada", "Marca B editada"]);
+});
+
+test("pregão permite acesso somente aos departamentos vinculados", async (t) => {
+  const { request, token, records } = await setup(t);
+  const buyer = token("2"), requester = token("1"), otherRequester = token("4");
+  records.users.push({ username: "bia2", role: "solicitador", departmentIds: [departmentA] });
+  records.sessions.push({ username: "bia2", tokenHash: hashToken(otherRequester), expiresAt: new Date(Date.now() + 60000) });
+  const item = { itemId: "item", lot: 1, number: 1, winnerMode: "item", supplierId: "supplier", price: 3, brand: "Marca", total: 10 };
+  const response = await request("/api/tenders", { method: "POST", token: buyer, body: {
+    name: "Pregão restrito", expiresOn: "2099-12-31", departmentIds: [departmentC, departmentB], items: [item]
+  } });
+  assert.equal(response.status, 201);
+  const tender = await response.json();
+  assert.deepEqual(tender.departmentIds, [departmentC, departmentB]);
+
+  const requesterTenders = async (user) => (await (await request("/api/tenders", { token: user })).json());
+  const unrestrictedResponse = await request("/api/tenders", { method: "POST", token: buyer, body: {
+    name: "Pregão geral", expiresOn: "2099-12-31", departmentIds: [],
+    items: [{ ...item, number: 2 }]
+  } });
+  assert.equal(unrestrictedResponse.status, 201);
+  const unrestricted = await unrestrictedResponse.json();
+  assert.deepEqual(unrestricted.departmentIds, []);
+  assert.ok((await requesterTenders(requester)).some((entry) => entry.id === tender.id));
+  assert.ok(!(await requesterTenders(otherRequester)).some((entry) => entry.id === tender.id));
+  assert.ok((await requesterTenders(otherRequester)).some((entry) => entry.id === unrestricted.id));
+  const summary = async (user) => (await (await request("/api/tenders/summary", { token: user })).json()).tenders;
+  assert.ok((await summary(requester)).some((entry) => entry.id === tender.id));
+  assert.ok(!(await summary(otherRequester)).some((entry) => entry.id === tender.id));
+  assert.equal((await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: requester })).status, 200);
+  assert.equal((await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentA}`, { token: otherRequester })).status, 403);
+  assert.equal((await request(`/api/tenders/${unrestricted.id}/availability?departmentId=${departmentA}`, { token: otherRequester })).status, 200);
+  assert.equal((await request(`/api/tenders/${tender.id}/items`, { token: otherRequester })).status, 403);
+
+  const order = { ...validOrder, tenderId: tender.id, departmentId: departmentA, AF: "",
+    itens: [{ ...validOrder.itens[0], tenderItemId: tender.items[0].id, valor_unitario: 3 }] };
+  assert.equal((await request("/api/orders", { method: "POST", token: otherRequester, body: order })).status, 403);
+  const group = {
+    tenderId: tender.id, departmentId: departmentA, deliveryLocationId: validOrder.deliveryLocationId,
+    data: validOrder.data, data_entrega: validOrder.data_entrega, descricao: "Pedido", tipo_documento: "AF",
+    novos_comentarios: [], itens: [{ tenderItemId: tender.items[0].id, catalogItemId: "item",
+      descricao: "Item", quantidade: 1, quantidade_entregue: 0, valor_unitario: 3 }]
+  };
+  const rejectedGroup = await request("/api/order-groups", { method: "POST", token: otherRequester, body: group });
+  assert.equal(rejectedGroup.status, 403);
+  assert.match((await rejectedGroup.json()).error, /não possui acesso/i);
+  assert.equal((await request(`/api/departments/${departmentB}`, { method: "DELETE", token: buyer })).status, 409);
 });
 
 test("itens desertos são mantidos, mas não podem ser usados em pedidos", async (t) => {
