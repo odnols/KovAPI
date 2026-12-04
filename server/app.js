@@ -36,7 +36,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   mountPasswordReset(app, db, wrap, options.passwordResetMailer === undefined ? createResetMailer() : options.passwordResetMailer);
 
   app.get("/api/departments", wrap(async (req, res) => {
-    const items = await departments.find({}, { projection: { _id: 0, id: 1, name: 1, color: 1 } }).sort({ name: 1 }).toArray();
+    const items = await departments.find({}, { projection: { _id: 0, id: 1, name: 1, color: 1 } }).sort({ _id: -1 }).toArray();
     res.json(items.map(({ id, name, color }) => ({ id, name, color: color || "" })));
   }));
   app.post("/api/register", rateLimit({

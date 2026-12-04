@@ -47,7 +47,7 @@ function mountSuppliers(app, db, authenticate, allow, wrap) {
   const suppliers = db.collection("suppliers");
   app.get("/api/suppliers", authenticate, allow("comprador"), wrap(async (req, res) => {
     const [all, users] = await Promise.all([
-      suppliers.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray(),
+      suppliers.find({}, { projection: { _id: 0 } }).sort({ _id: -1 }).toArray(),
       db.collection("users").find({ role: "fornecedor" }, { projection: { _id: 0, supplierCode: 1, accountStatus: 1 } }).toArray()
     ]);
     res.json(all.map((supplier) => ({

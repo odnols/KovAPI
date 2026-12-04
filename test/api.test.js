@@ -7,6 +7,7 @@ const crypto = require("node:crypto");
 const ExcelJS = require("exceljs");
 const { headers, supplierHeaders, itemHeaders } = require("../server/excel-import");
 const { createApp } = require("../server/app");
+const { normalizeUnit } = require("../server/imports");
 const { hashPassword, hashToken } = require("../server/auth");
 const { createResetMailer } = require("../server/password-reset");
 const { today } = require("../server/tender-date");
@@ -265,7 +266,7 @@ test("importa pregão a partir de planilha revisada e rejeita dados inseguros", 
   const response = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() });
   assert.equal(response.status, 200);
   const preview = await response.json();
-  assert.deepEqual(preview.items[0], { number: 1, lot: 1, description: "Papel A4", unit: "PACOTE",
+  assert.deepEqual(preview.items[0], { number: 1, lot: 1, description: "Papel A4", unit: "Pacote",
     quantity: 10.5, price: 25.5, supplierName: "Fornecedor", supplierCnpj: "01234567000189", brand: "Marca A" });
   assert.equal((await request("/api/imports", { method: "POST", token: token("2"), body: {
     type: "pregoes", ...preview, expiresOn: "2099-12-31", items: [{ ...preview.items[0], brand: "  " }]
@@ -331,7 +332,7 @@ test("exclui somente licitações sem pedidos e exige permissão de comprador", 
 
 test("descrições longas de pregão são importadas e disponibilizadas com nome abreviado", async (t) => {
   const { request, token, records } = await setup(t);
-  const description = `${"A".repeat(99)}\n${"A".repeat(1900)}`;
+  const description = `${"Produto com embalagem ".repeat(5)}${"A".repeat(1800)}`;
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("Pregão");
   sheet.getCell("B1").value = "Pregão longo";
@@ -351,7 +352,7 @@ test("descrições longas de pregão são importadas e disponibilizadas com nome
   response = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "pregoes", ...preview, expiresOn: "2099-12-31" } });
   assert.equal(response.status, 201);
   const product = records.catalogItems.find((item) => item.description === description);
-  assert.equal(product.name, description.replace(/\s+/g, " ").slice(0, 100).trimEnd());
+  assert.equal(product.name, "Produto com embalagem Produto com embalagem Produto com embalagem Produto com embalagem Produto com");
   assert.equal(product.description.length, 2000);
   sheet.getCell("C5").value = description + "A";
   assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
@@ -438,6 +439,7 @@ test("importa fornecedores e itens de planilhas sem sobrescrever cadastros exist
   response = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("itens") });
   assert.equal(response.status, 200);
   preview = await response.json();
+  assert.equal(preview.items[0].unit, "Pacote");
   response = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "itens", ...preview } });
   assert.equal(response.status, 201);
   assert.equal(records.catalogItems.find((item) => item.description === "Papel sulfite branco tamanho A4").name, "Papel A4");
@@ -506,7 +508,7 @@ test("importação isolada cria apenas os fornecedores ou itens selecionados", a
   assert.deepEqual(await itemResponse.json(), { suppliers: 0, units: 1, items: 1, tenderId: "" });
   assert.equal(records.suppliers.length, 2);
   const saved = records.catalogItems.find((item) => item.description === record.description);
-  assert.equal(saved.unit, "PACOTE");
+  assert.equal(saved.unit, "Pacote");
 });
 
 test("notificações respeitam participação, acesso, autor e leitura individual", async (t) => {
@@ -833,6 +835,7 @@ test("expiração bloqueia novos pedidos a partir do dia e mantém edição dos 
 
 test("consulta de itens do pregão mostra todos os fornecedores e desertos sem expor limites", async (t) => {
   const { request, token, records } = await setup(t);
+  records.catalogItems[0].description = "Descrição completa do item";
   records.tenders[0].incompleta = true;
   records.tenders[0].items.push({ id: "deserto", description: "Deserto", unit: "un", lot: 2, number: 1,
     total: 2500, allocations: [] });
@@ -845,6 +848,7 @@ test("consulta de itens do pregão mostra todos os fornecedores e desertos sem e
   assert.equal(result.items.length, 2);
   assert.equal(result.items[0].supplierName, "Loja");
   assert.equal(result.items[0].price, 3);
+  assert.equal(result.items[0].fullDescription, "Descrição completa do item");
   assert.equal(result.items[1].total, 2.5);
   assert.equal(result.items[1].supplierId, "");
   assert.equal(result.items[1].price, null);
@@ -858,6 +862,25 @@ test("consulta de itens do pregão mostra todos os fornecedores e desertos sem e
   records.tenders[0].items[0].allocations = [{ departmentId: departmentB, limit: 5000 }];
   assert.equal((await summary(token("1"))).canCreateOrders, false);
   assert.equal((await summary(token("2"))).canCreateOrders, true);
+});
+
+test("importação normaliza unidades no singular e reutiliza unidades cadastradas", async (t) => {
+  const { request, token, records } = await setup(t);
+  assert.equal(normalizeUnit("UNIDADES"), "Unidade");
+  assert.equal(normalizeUnit("PACOTES"), "Pacote");
+  assert.equal(normalizeUnit("BOTIJÕES"), "Botijão");
+  records.units.push({ id: "packages", name: "Pacotes", abbreviation: "PCT" });
+  const before = records.units.length;
+  const response = await request("/api/imports", { method: "POST", token: token("2"), body: {
+    type: "pregoes", name: "Pregão unidade normalizada", number: "55/2026", expiresOn: "2099-12-31",
+    items: [{ lot: 1, number: 1, description: "Produto não cadastrado", unit: "PACOTES", quantity: 2,
+      price: null, brand: "", supplierName: "", supplierCnpj: "" }]
+  } });
+  assert.equal(response.status, 201);
+  assert.equal(records.units.length, before);
+  assert.equal(records.catalogItems.at(-1).unitId, "packages");
+  assert.equal(records.catalogItems.at(-1).unit, "Pacote");
+  assert.equal(records.tenders.at(-1).items[0].unit, "Pacote");
 });
 
 test("regularização preserva consumo anterior e bloqueia fornecedor sem cadastro", async (t) => {

@@ -206,7 +206,7 @@ function catalog(db) {
   };
   const mount = (app, authenticate, allow, wrap) => {
     app.get("/api/units", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
-      res.json(await units.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray());
+      res.json(await units.find({}, { projection: { _id: 0 } }).sort({ _id: -1 }).toArray());
     }));
     app.post("/api/units", authenticate, allow("comprador"), wrap(async (req, res) => {
       if (typeof req.body?.name !== "string" || !req.body.name.trim() || req.body.name.trim().length > 120) {
@@ -237,7 +237,7 @@ function catalog(db) {
       res.status(204).end();
     }));
     app.get("/api/catalog-items", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
-      res.json(await items.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray());
+      res.json(await items.find({}, { projection: { _id: 0 } }).sort({ _id: -1 }).toArray());
     }));
     app.post("/api/catalog-items", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const unit = await units.findOne({ id: req.body?.unitId });
@@ -277,7 +277,7 @@ function catalog(db) {
       })) });
     }));
     app.get("/api/tenders", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
-      const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray();
+      const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ _id: -1 }).toArray();
       const permitted = req.session.role === "solicitador" ? req.session.departmentIds : null;
       res.json(all.filter((tender) => !permitted || !tender.incompleta).map(publicTender).map((tender) => permitted ? {
         ...tender,
@@ -289,9 +289,13 @@ function catalog(db) {
     app.get("/api/tenders/:id/items", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const tender = await tenders.findOne({ id: req.params.id });
       if (!tender) throw fail(404, "Licitação não encontrada.");
+      const products = await items.find({ id: { $in: tender.items.map((entry) => entry.itemId) } },
+        { projection: { _id: 0, id: 1, description: 1 } }).toArray();
+      const descriptions = new Map(products.map((item) => [item.id, item.description]));
       res.json({ name: tender.name, ...(tender.number ? { number: tender.number } : {}),
         items: tender.items.map((entry) => ({
-          description: entry.description, unit: entry.unit, lot: entry.lot, number: entry.number,
+          description: entry.description, fullDescription: descriptions.get(entry.itemId) || entry.description,
+          unit: entry.unit, lot: entry.lot, number: entry.number,
           total: entry.total / 1000, supplierId: entry.supplierId || "", supplierName: entry.supplierName || "",
           price: entry.price ?? null
         }))
@@ -350,7 +354,7 @@ function catalog(db) {
       res.status(204).end();
     }));
     app.get("/api/delivery-locations", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
-      res.json(await deliveryLocations.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray());
+      res.json(await deliveryLocations.find({}, { projection: { _id: 0 } }).sort({ _id: -1 }).toArray());
     }));
     app.post("/api/delivery-locations", authenticate, allow("comprador"), wrap(async (req, res) => {
       const address = name(req.body?.name);

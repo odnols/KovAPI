@@ -9,6 +9,31 @@ const { extractTenderWorkbook, extractCatalogWorkbook } = require("./excel-impor
 const { expirationDate } = require("./tender-date");
 
 const key = (value) => value.trim().replace(/\s+/g, " ").toLocaleLowerCase("pt-BR");
+const normalizeUnit = (value) => {
+  const singularize = (word) => {
+    if (word === "meses") return "mês";
+    if (word.endsWith("ões") || word.endsWith("ães") || word.endsWith("ãos")) return `${word.slice(0, -3)}ão`;
+    if (word.endsWith("ais")) return `${word.slice(0, -3)}al`;
+    if (word.endsWith("éis")) return `${word.slice(0, -3)}el`;
+    if (word.endsWith("óis")) return `${word.slice(0, -3)}ol`;
+    if (word.endsWith("zes") || word.endsWith("res")) return word.slice(0, -2);
+    return word.endsWith("s") ? word.slice(0, -1) : word;
+  };
+  const normalized = value.trim().replace(/\s+/g, " ").toLocaleLowerCase("pt-BR")
+    .split(" ").map(singularize).join(" ");
+  return normalized ? `${normalized[0].toLocaleUpperCase("pt-BR")}${normalized.slice(1)}` : normalized;
+};
+const unitKey = (value) => key(normalizeUnit(value)).normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+const shortNameFromDescription = (description) => {
+  const normalized = description.replace(/\s+/g, " ").trim();
+  let shortName = "";
+  for (const word of normalized.split(" ")) {
+    const candidate = shortName ? `${shortName} ${word}` : word;
+    if (candidate.length > 100) break;
+    shortName = candidate;
+  }
+  return shortName || normalized.slice(0, 100);
+};
 const text = (value, label, max, preserveWhitespace = false) => {
   if (typeof value !== "string" || value.trim().length < 1 || value.trim().length > max) {
     throw fail(400, `Informe ${label} com até ${max} caracteres.`);
@@ -43,7 +68,7 @@ function validateImport(body, preview = false) {
     if (type !== "fornecedores") {
       record.description = text(item.description, "a descrição do item", 2000, true);
       if (record.description.length < 2) throw fail(400, "A descrição do item deve ter pelo menos dois caracteres.");
-      record.unit = text(item.unit, "a unidade", 20);
+      record.unit = normalizeUnit(text(item.unit, "a unidade", 20));
       if (type === "itens" && item.shortName !== undefined && item.shortName !== "") {
         record.shortName = text(item.shortName, "o nome abreviado", 100);
         if (record.shortName.length < 2) throw fail(400, "O nome abreviado deve ter pelo menos dois caracteres.");
@@ -80,7 +105,10 @@ function mountImports(app, db, authenticate, allow, wrap) {
         throw fail(400, "Envie uma planilha .xlsx válida de até 5 MB.");
       }
       const result = type === "pregoes" ? await extractTenderWorkbook(req.file.buffer) : await extractCatalogWorkbook(req.file.buffer, type);
-      validateImport({ type, ...result }, true);
+      const validated = validateImport({ type, ...result }, true);
+      result.items.forEach((item, index) => {
+        if (validated.records[index].unit) item.unit = validated.records[index].unit;
+      });
       return res.json(result);
     }
     if (!req.file || !/\.pdf$/i.test(req.file.originalname) || req.file.buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
@@ -120,31 +148,32 @@ function mountImports(app, db, authenticate, allow, wrap) {
           }
           let product;
           if (record.description) {
-            const matchingUnits = units.filter((entry) => key(entry.name) === key(record.unit) ||
-              (entry.abbreviation && key(entry.abbreviation) === key(record.unit)));
+            const matchingUnits = units.filter((entry) => unitKey(entry.name) === unitKey(record.unit) ||
+              (entry.abbreviation && unitKey(entry.abbreviation) === unitKey(record.unit)));
             if (matchingUnits.length > 1) throw fail(409, `Há mais de uma unidade correspondente a ${record.unit}.`);
             let unit = matchingUnits[0];
             if (!unit) {
-              unit = { id: crypto.randomUUID(), name: record.unit, abbreviation: record.unit, description: "" };
+              unit = { id: crypto.randomUUID(), name: normalizeUnit(record.unit), abbreviation: normalizeUnit(record.unit), description: "" };
               await db.collection("units").insertOne(unit, { session });
               units.push(unit);
               counts.units++;
             }
+            const unitName = normalizeUnit(unit.name);
             const matches = products.filter((entry) => entry.unitId === unit.id &&
               key(entry.description || entry.name) === key(record.description));
             if (matches.length > 1) throw fail(409, "Há mais de um item correspondente à mesma descrição e unidade.");
             product = matches[0];
             if (!product) {
-              const shortName = record.shortName || record.description.replace(/\s+/g, " ").slice(0, 100).trimEnd();
+              const shortName = record.shortName || shortNameFromDescription(record.description);
               product = { id: crypto.randomUUID(), name: shortName, abbreviation: shortName.slice(0, 20),
-                description: record.description, unitId: unit.id, unit: unit.name };
+                description: record.description, unitId: unit.id, unit: unitName };
               await db.collection("catalogItems").insertOne(product, { session });
               products.push(product);
               counts.items++;
             }
           }
           if (type === "pregoes") entries.push({
-            id: crypto.randomUUID(), itemId: product.id, description: product.name, unit: product.unit,
+            id: crypto.randomUUID(), itemId: product.id, description: product.name, unit: normalizeUnit(product.unit),
             lot: record.lot, number: record.number, winnerMode: "item",
             ...(supplier ? { supplierId: supplier.id, supplierCode: supplier.code, supplierName: supplier.name } : {}),
             ...(record.price != null ? { price: record.price } : {}), brand: record.brand,
@@ -168,4 +197,4 @@ function mountImports(app, db, authenticate, allow, wrap) {
   }));
 }
 
-module.exports = { mountImports, validateImport };
+module.exports = { mountImports, normalizeUnit, shortNameFromDescription, validateImport };
