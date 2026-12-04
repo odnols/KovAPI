@@ -147,10 +147,11 @@ function catalog(db) {
     }
     return { name: title, expiresOn, items: entries, ...(existing?.incompleta ? { incompleta: entries.some((entry) => entry.supplierId && !entry.allocations.length) } : {}) };
   };
+  const canCreateOrders = (tender) => isExpirationDate(tender.expiresOn) && tender.expiresOn > today() && !tender.incompleta;
   const publicTender = (tender) => ({
     id: tender.id, name: tender.name, ...(tender.number ? { number: tender.number } : {}),
     ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}),
-    canCreateOrders: isExpirationDate(tender.expiresOn) && tender.expiresOn > today() && !tender.incompleta,
+    canCreateOrders: canCreateOrders(tender),
     ...(tender.incompleta ? { incompleta: true } : {}),
     items: tender.items.map((entry) => ({
       ...entry, total: entry.total / 1000,
@@ -270,7 +271,9 @@ function catalog(db) {
       const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray();
       res.json({ today: today(), tenders: all.map((tender) => ({
         id: tender.id, name: tender.name, ...(tender.number ? { number: tender.number } : {}),
-        ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}), ...(tender.incompleta ? { incompleta: true } : {})
+        ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}), ...(tender.incompleta ? { incompleta: true } : {}),
+        canCreateOrders: canCreateOrders(tender) && tender.items.some((item) => item.supplierId &&
+          item.allocations.some((allocation) => req.session.role !== "solicitador" || req.session.departmentIds.includes(allocation.departmentId)))
       })) });
     }));
     app.get("/api/tenders", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
@@ -282,6 +285,17 @@ function catalog(db) {
           ...item, allocations: item.allocations.filter((allocation) => permitted.includes(allocation.departmentId))
         })).filter((item) => item.allocations.length)
       } : tender).filter((tender) => tender.items.length));
+    }));
+    app.get("/api/tenders/:id/items", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
+      const tender = await tenders.findOne({ id: req.params.id });
+      if (!tender) throw fail(404, "Licitação não encontrada.");
+      res.json({ name: tender.name, ...(tender.number ? { number: tender.number } : {}),
+        items: tender.items.map((entry) => ({
+          description: entry.description, unit: entry.unit, lot: entry.lot, number: entry.number,
+          total: entry.total / 1000, supplierId: entry.supplierId || "", supplierName: entry.supplierName || "",
+          price: entry.price ?? null
+        }))
+      });
     }));
     app.get("/api/tenders/:id/availability", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const departmentId = req.query.departmentId;

@@ -58,7 +58,9 @@ As células de texto podem conter formatação parcial; fórmulas continuam send
 
 Itens aceitam nome abreviado de até 100 caracteres e descrição completa de até 2000. Na importação de pregões, itens novos recebem como nome os primeiros 100 caracteres da descrição; cadastros existentes não são alterados. A disponibilidade da licitação inclui `fullDescription` do item cadastrado para consulta na criação do pedido.
 
-`GET /api/tenders/summary` lista os pregões e datas para solicitadores e compradores. Novos pedidos são recusados a partir da data de expiração, inclusive, ou quando a data não está cadastrada. Pedidos existentes continuam editáveis. A data atual usa o fuso `America/Sao_Paulo`.
+`GET /api/tenders/summary` lista os pregões e datas para solicitadores e compradores e indica em `canCreateOrders` se o pregão está vigente, completo e tem itens com vencedor e limite para os departamentos da conta. A disponibilidade de saldo é conferida separadamente. Novos pedidos são recusados a partir da data de expiração, inclusive, ou quando a data não está cadastrada. Pedidos existentes continuam editáveis. A data atual usa o fuso `America/Sao_Paulo`.
+
+`GET /api/tenders/:id/items` permite a solicitadores, compradores e administradores consultar todos os itens de um pregão, inclusive desertos e itens de outros departamentos, com fornecedor, quantidade licitada e preço unitário. A resposta não inclui códigos de fornecedor nem limites por departamento. A seleção de itens para pedidos continua limitada aos departamentos autorizados.
 
 Dispensas usam `POST /api/exemptions` em multipart, com o campo JSON `order` e os PDFs `termo`, `reserva` e `demanda` obrigatórios (até 5 MB cada). A criação e os documentos são persistidos em transação. As rotas `/api/exemptions/:id/documents` e `/api/exemptions/:id/documents/:type` exigem comprador ou solicitador do departamento. Um comprador decide em `PATCH /api/exemptions/:id/decision` (`versao` e `decision`: `aprovado` ou `indeferido`); não é possível reabrir uma dispensa indeferida.
 
@@ -68,7 +70,9 @@ O cadastro público também é limitado por IP e por processo. Em hospedagens co
 
 Solicitadores criam pedidos; compradores criam e editam pedidos e alteram seu status. Novos pedidos são pendentes até um comprador liberá-los como `em aberto`. Pedidos não liberados são acessíveis apenas a compradores e a solicitadores vinculados ao departamento do pedido; registros antigos não liberados sem departamento ficam restritos aos compradores. Fornecedores só acessam pedidos liberados vinculados ao código de sua conta, podendo alterar prazos e anexar notas fiscais; pedidos concluídos permanecem acessíveis. Todos os três perfis podem enviar mensagens nos pedidos acessíveis. Sem login, a consulta exige o código do fornecedor e não retorna pedidos pendentes, mensagens ou notas. Os status de pedidos antigos são preservados.
 
-`GET /api/orders` inclui `deliveryLocation` com nome e endereço do local vinculado a cada pedido autorizado, ou `null` quando não houver local. O site usa o endereço para carregar um mapa do OpenStreetMap, inclusive na consulta pública pelo código.
+`DELETE /api/orders/:id` recebe `versao` em JSON e permite a compradores e administradores excluir permanentemente pedidos comuns pendentes sem entregas, notas fiscais ou histórico de cancelamento. Dispensas e suas AF/OS não são aceitas. A exclusão remove os comentários e registros de leitura das notificações e libera o saldo reservado da licitação em transação; uma versão desatualizada é recusada.
+
+`GET /api/orders` inclui `deliveryLocation` com nome e endereço do local vinculado a cada pedido autorizado, ou `null` quando não houver local. O site usa o endereço para carregar um mapa do OpenStreetMap nos detalhes do pedido.
 
 Fornecedores também podem atualizar quantidades entregues em pedidos `em aberto` via `PATCH /api/orders/:id/delivery`, informando `versao` e itens com `codigo` e `quantidade_entregue`. A API valida o vínculo, os limites e a versão, recalcula os valores e registra nos comentários o item e lote da licitação e as quantidades anterior e nova; quando o lote de um pedido antigo não pode ser encontrado, o evento informa essa ausência. Pedidos concluídos precisam ser reabertos pelo comprador. Alterações de prazo e inclusão de notas também geram eventos de fornecedor.
 

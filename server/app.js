@@ -495,6 +495,28 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     }));
     res.json(updated);
   }));
+  app.delete("/api/orders/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const { versao } = req.body || {};
+    if (!Number.isSafeInteger(versao) || versao < 1) throw fail(400, "Versão inválida.");
+    await transaction(db, async (session) => {
+      const filter = { id: req.params.id, versao };
+      const current = await orders.findOne(filter, { session });
+      if (!current) throw fail(409, "Pedido alterado ou removido. Recarregue a página.");
+      if (current.origem === "dispensa" || current.dispensaId) {
+        throw fail(409, "Pedidos de dispensa não podem ser excluídos nesta operação.");
+      }
+      if (current.status !== "pendente" || (current.itens || []).some((item) => Number(item.quantidade_entregue || 0) !== 0) ||
+          await db.collection("invoices").findOne({ orderId: current.id }, { session }) ||
+          (current.cancelamentos || []).length || await db.collection("cancellationAttachments").findOne({ orderId: current.id }, { session })) {
+        throw fail(409, "Somente pedidos pendentes sem entregas, notas fiscais ou histórico de cancelamento podem ser excluídos.");
+      }
+      if (current.tenderId) await catalogs.lock(current.tenderId, session);
+      const result = await orders.deleteOne(filter, { session });
+      if (!result.deletedCount) throw fail(409, "Pedido alterado ou removido. Recarregue a página.");
+      await db.collection("notificationReads").deleteMany({ orderId: current.id }, { session });
+    });
+    res.status(204).end();
+  }));
   app.patch("/api/orders/:id/status", authenticate, allow("comprador"), wrap(async (req, res) => {
     const { status, versao } = req.body || {};
     if (!["em aberto", "concluido"].includes(status) || !Number.isSafeInteger(versao) || versao < 1) {

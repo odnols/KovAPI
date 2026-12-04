@@ -169,6 +169,38 @@ const validOrder = {
   novos_comentarios: []
 };
 
+test("exclusão de pedido exige comprador, versão atual e pedido pendente sem entregas ou notas", async (t) => {
+  const { request, records, token } = await setup(t);
+  const order = { id: "PED-EXCLUIR", versao: 1, status: "pendente", tenderId: "tender", departmentId: departmentC,
+    itens: [{ tenderItemId: "item", quantidade: 5, quantidade_entregue: 0 }] };
+  records.orders.push(order);
+  records.notificationReads.push({ orderId: order.id, eventId: "evento" });
+  const remove = (user, versao) => request(`/api/orders/${order.id}`, { method: "DELETE", token: user, body: { versao } });
+  const availability = async () => (await (await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: token("2") })).json())[0].available;
+  assert.equal(await availability(), 999995);
+  assert.equal((await remove(token("1"), 1)).status, 403);
+  assert.equal((await remove(token("2"), 2)).status, 409);
+  order.status = "em aberto";
+  assert.equal((await remove(token("2"), 1)).status, 409);
+  order.status = "pendente";
+  order.itens[0].quantidade_entregue = 1;
+  assert.equal((await remove(token("2"), 1)).status, 409);
+  order.itens[0].quantidade_entregue = 0;
+  records.invoices.push({ orderId: order.id });
+  assert.equal((await remove(token("2"), 1)).status, 409);
+  records.invoices.pop();
+  order.cancelamentos = [{ status: "recusado" }];
+  assert.equal((await remove(token("2"), 1)).status, 409);
+  order.cancelamentos = [];
+  order.origem = "dispensa";
+  assert.equal((await remove(token("2"), 1)).status, 409);
+  delete order.origem;
+  assert.equal((await remove(token("2"), 1)).status, 204);
+  assert.equal(await availability(), 1000000);
+  assert.equal(records.orders.some((item) => item.id === order.id), false);
+  assert.equal(records.notificationReads.length, 0);
+});
+
 function examplePdf() {
   const lines = [
     "Pregao Eletronico Registro de Precos n 010/2026",
@@ -797,6 +829,35 @@ test("expiração bloqueia novos pedidos a partir do dia e mantém edição dos 
   assert.equal((await request("/api/tenders/summary", { token: token("3") })).status, 403);
   assert.equal((await request("/api/tenders", { method: "POST", token: buyer,
     body: { name: "Inválida", expiresOn: "2026-02-30", items: [] } })).status, 400);
+});
+
+test("consulta de itens do pregão mostra todos os fornecedores e desertos sem expor limites", async (t) => {
+  const { request, token, records } = await setup(t);
+  records.tenders[0].incompleta = true;
+  records.tenders[0].items.push({ id: "deserto", description: "Deserto", unit: "un", lot: 2, number: 1,
+    total: 2500, allocations: [] });
+  assert.equal((await request("/api/tenders/tender/items")).status, 401);
+  assert.equal((await request("/api/tenders/tender/items", { token: token("3") })).status, 403);
+  assert.equal((await request("/api/tenders/inexistente/items", { token: token("1") })).status, 404);
+  const response = await request("/api/tenders/tender/items", { token: token("1") });
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(result.items.length, 2);
+  assert.equal(result.items[0].supplierName, "Loja");
+  assert.equal(result.items[0].price, 3);
+  assert.equal(result.items[1].total, 2.5);
+  assert.equal(result.items[1].supplierId, "");
+  assert.equal(result.items[1].price, null);
+  assert.equal(Object.hasOwn(result.items[0], "allocations"), false);
+  assert.equal(Object.hasOwn(result.items[0], "supplierCode"), false);
+  assert.deepEqual(await (await request("/api/tenders", { token: token("1") })).json(), []);
+  const summary = async (user) => (await (await request("/api/tenders/summary", { token: user })).json()).tenders[0];
+  assert.equal((await summary(token("1"))).canCreateOrders, false);
+  records.tenders[0].incompleta = false;
+  assert.equal((await summary(token("1"))).canCreateOrders, true);
+  records.tenders[0].items[0].allocations = [{ departmentId: departmentB, limit: 5000 }];
+  assert.equal((await summary(token("1"))).canCreateOrders, false);
+  assert.equal((await summary(token("2"))).canCreateOrders, true);
 });
 
 test("regularização preserva consumo anterior e bloqueia fornecedor sem cadastro", async (t) => {
