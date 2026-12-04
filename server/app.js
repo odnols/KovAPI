@@ -389,9 +389,20 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       projection: { _id: 0, id: 1, name: 1, description: 1 }
     }).toArray() : [];
     const byId = new Map(locations.map((location) => [location.id, location]));
+    const parentIds = result.filter((order) => order.pedidoPai).map((order) => order.id);
+    const children = parentIds.length ? await orders.find({ pedidoPaiId: { $in: parentIds } }, {
+      projection: { _id: 0, id: 1, pedidoPaiId: 1, fornecedor: 1, status: 1, total: 1, valor_entregue: 1, valor_aberto: 1 }
+    }).sort({ id: 1 }).toArray() : [];
+    const summaryOf = (parentId) => children.filter((child) => child.pedidoPaiId === parentId);
+    const groupStatus = (list) => !list.length || list.every((child) => child.status === "pendente") ? "pendente"
+      : list.every((child) => child.status === "concluido") ? "concluido" : "em aberto";
     res.json(result.map((order) => {
       const location = byId.get(order.deliveryLocationId);
-      return { ...order, deliveryLocation: location ? { name: location.name, description: location.description } : null };
+      const list = order.pedidoPai ? summaryOf(order.id) : [];
+      const sum = (field) => Number(list.reduce((total, child) => total + (child[field] || 0), 0).toFixed(2));
+      const extra = order.pedidoPai ? { subPedidosDetalhes: list, status: groupStatus(list),
+        ...(list.length ? { total: sum("total"), valor_entregue: sum("valor_entregue"), valor_aberto: sum("valor_aberto") } : {}) } : {};
+      return { ...order, ...extra, deliveryLocation: location ? { name: location.name, description: location.description } : null };
     }));
   }));
   const makeComments = (comments, session) => comments.map((texto) => ({
@@ -444,6 +455,60 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     delete created.notificationFollowStarts;
     res.status(201).json(created);
   }));
+  app.post("/api/order-groups", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
+    const body = req.body || {};
+    if (typeof body.tenderId !== "string" || !Array.isArray(body.itens) || !body.itens.length || body.itens.length > 500) {
+      return res.status(400).json({ error: "Informe a licitação e os itens do pedido." });
+    }
+    const created = await transaction(db, async (session) => {
+      const tender = await db.collection("tenders").findOne({ id: body.tenderId }, { session });
+      if (!tender) throw fail(400, "Licitação não encontrada.");
+      const groups = new Map();
+      for (const raw of body.itens) {
+        const entry = tender.items.find((candidate) => (candidate.id || candidate.itemId) === raw?.tenderItemId);
+        if (!entry || !entry.supplierCode) throw fail(400, "Regularize o vencedor e o preço da licitação antes de usar este item.");
+        if (!groups.has(entry.supplierCode)) groups.set(entry.supplierCode, { name: entry.supplierName, itens: [] });
+        groups.get(entry.supplierCode).itens.push(raw);
+      }
+      const nextId = async () => {
+        const counter = await db.collection("counters").findOneAndUpdate(
+          { _id: "orders" }, { $inc: { value: 1 } }, { upsert: true, returnDocument: "after", session }
+        );
+        return `PED-${String(counter.value).padStart(6, "0")}`;
+      };
+      const parentId = await nextId();
+      const children = [];
+      for (const [code, group] of groups) {
+        let validated;
+        try {
+          validated = validateOrder({ ...body, AF: "", codigo_fornecedor: code, fornecedor: group.name, itens: group.itens });
+        } catch (error) { throw fail(400, error.message); }
+        if (!validated.fields.tipo_documento) throw fail(400, "Selecione AF ou OS.");
+        const binding = await catalogs.validateOrder(validated.fields, { ...body, itens: group.itens }, req.session, session);
+        children.push({
+          id: await nextId(), ...validated.fields, ...binding, status: "pendente", pedidoPaiId: parentId,
+          comentarios: makeComments(validated.comments, req.session), notificationFollowers: [req.session.username],
+          notificationFollowStarts: { [followKey(req.session.username)]: 0 }, versao: 1
+        });
+      }
+      const first = children[0];
+      const itens = children.flatMap((child) => child.itens.map((item) => ({ ...item, fornecedor: child.fornecedor, subPedidoId: child.id })))
+        .map((item, index) => ({ ...item, codigo: index + 1 }));
+      const parent = {
+        id: parentId, pedidoPai: true, subPedidos: children.map((child) => child.id),
+        data: first.data, data_entrega: first.data_entrega, descricao: first.descricao, fornecedor: "", codigo_fornecedor: "",
+        tipo_documento: first.tipo_documento, AF: "", deliveryLocationId: first.deliveryLocationId,
+        departmentId: first.departmentId, departmentName: first.departmentName, tenderName: first.tenderName,
+        ...recalculateOrder(itens), status: "pendente", comentarios: [], notificationFollowers: [req.session.username],
+        notificationFollowStarts: { [followKey(req.session.username)]: 0 }, versao: 1
+      };
+      await orders.insertOne(parent, { session });
+      await orders.insertMany(children, { session });
+      return { parent, children };
+    });
+    const clean = ({ _id, notificationFollowers, notificationFollowStarts, ...rest }) => rest;
+    res.status(201).json({ ...clean(created.parent), subPedidosDetalhes: created.children.map(clean) });
+  }));
   app.put("/api/orders/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
     let order;
     try { order = validateOrder(req.body); } catch (error) { return res.status(400).json({ error: error.message }); }
@@ -453,6 +518,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       const current = await orders.findOne(filter, { session });
       if (!current) throw fail(409, "Pedido alterado ou removido. Recarregue a página antes de salvar.");
       if (current.origem === "dispensa") throw fail(400, "A dispensa deve ser avaliada nos seus detalhes.");
+      if (current.pedidoPai) throw fail(400, "Edite os sub-pedidos individualmente.");
       if (current.dispensaId) throw fail(400, "Itens e fornecedor de uma AF/OS de dispensa não podem ser alterados nesta edição.");
       if ((current.cancelamentos || []).length && current.codigo_fornecedor !== order.fields.codigo_fornecedor) {
         throw fail(409, "Não é possível alterar o fornecedor de um pedido com histórico de cancelamento.");
@@ -502,6 +568,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       const filter = { id: req.params.id, versao };
       const current = await orders.findOne(filter, { session });
       if (!current) throw fail(409, "Pedido alterado ou removido. Recarregue a página.");
+      if (current.pedidoPai) throw fail(409, "Exclua os sub-pedidos individualmente.");
       if (current.origem === "dispensa" || current.dispensaId) {
         throw fail(409, "Pedidos de dispensa não podem ser excluídos nesta operação.");
       }
@@ -513,6 +580,15 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       if (current.tenderId) await catalogs.lock(current.tenderId, session);
       const result = await orders.deleteOne(filter, { session });
       if (!result.deletedCount) throw fail(409, "Pedido alterado ou removido. Recarregue a página.");
+      if (current.pedidoPaiId) {
+        const parent = await orders.findOne({ id: current.pedidoPaiId, pedidoPai: true }, { session });
+        const remaining = (parent?.subPedidos || []).filter((id) => id !== current.id);
+        if (parent && !remaining.length) await orders.deleteOne({ id: parent.id }, { session });
+        else if (parent) {
+          const itens = parent.itens.filter((item) => item.subPedidoId !== current.id).map((item, index) => ({ ...item, codigo: index + 1 }));
+          await orders.updateOne({ id: parent.id }, { $set: { subPedidos: remaining, itens, ...recalculateOrder(itens) }, $inc: { versao: 1 } }, { session });
+        }
+      }
       await db.collection("notificationReads").deleteMany({ orderId: current.id }, { session });
     });
     res.status(204).end();
@@ -526,6 +602,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     const current = await orders.findOne(filter);
     if (!current) return res.status(409).json({ error: "Pedido alterado ou removido. Atualize a lista e tente novamente." });
     if (current.origem === "dispensa") return res.status(400).json({ error: "A dispensa deve ser avaliada nos seus detalhes." });
+    if (current.pedidoPai) return res.status(400).json({ error: "Altere o status dos sub-pedidos individualmente." });
     const update = { $set: { status }, $inc: { versao: 1 } };
     if (current.status !== status) {
       if (current.status === "pendente" && status !== "em aberto") {
