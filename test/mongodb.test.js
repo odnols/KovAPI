@@ -87,7 +87,7 @@ test("persistência real de pedido, prazo, mensagens e nota fiscal", { skip: !pr
     { username: "loja", role: "fornecedor", supplierCode: "a".repeat(16) },
     { username: "bia", role: "comprador" }
   ]);
-  await db.collection("tenders").insertOne({ id: tenderId, name: "Pregão", revision: 0, items: [
+  await db.collection("tenders").insertOne({ id: tenderId, name: "Pregão", expiresOn: "2099-12-31", revision: 0, items: [
     { id: itemId, itemId, description: "Item", unit: "un", total: 1000000000, supplierId: "supplier", supplierCode: "a".repeat(16), supplierName: "Loja", price: 3,
       lot: 1, number: 1, winnerMode: "item", allocations: [{ departmentId, limit: 1000000000 }] }
   ] });
@@ -248,8 +248,8 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
     const unit = await (await request("/api/units", buyer, "POST", { name: "un", abbreviation: "un" })).json();
     assert.equal((await request("/api/catalog-items", buyer, "POST", { name: "Produto", unitId: "inválida" })).status, 400);
     const item = await (await request("/api/catalog-items", buyer, "POST", { name: "Produto", abbreviation: "Produto", unitId: unit.id })).json();
-    const tenderData = { name: "Pregão 01", items: [{
-      itemId: item.id, lot: 1, number: 1, winnerMode: "item", supplierId, price: 3,
+    const tenderData = { name: "Pregão 01", expiresOn: "2099-12-31", items: [{
+      itemId: item.id, lot: 1, number: 1, winnerMode: "item", supplierId, price: 3, brand: "Marca A",
       total: 50, allocations: departments.map((departmentId, index) => ({ departmentId, limit: [25, 10, 15][index] }))
     }] };
     const invalid = structuredClone(tenderData);

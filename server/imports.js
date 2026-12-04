@@ -6,6 +6,7 @@ const { fail, transaction } = require("./departments");
 const { supplierIdentity, supplierContactFields } = require("./suppliers");
 const { extractHomologation } = require("./import-parser");
 const { extractTenderWorkbook, extractCatalogWorkbook } = require("./excel-import");
+const { expirationDate } = require("./tender-date");
 
 const key = (value) => value.trim().replace(/\s+/g, " ").toLocaleLowerCase("pt-BR");
 const text = (value, label, max) => {
@@ -15,19 +16,22 @@ const text = (value, label, max) => {
   return value.trim().replace(/\s+/g, " ");
 };
 
-function validateImport(body) {
+function validateImport(body, preview = false) {
   const { type, items } = body || {};
   if (!["pregoes", "fornecedores", "itens"].includes(type) || !Array.isArray(items) || !items.length || items.length > 200) {
     throw fail(400, "Selecione o tipo e informe entre 1 e 200 registros.");
   }
   const name = type === "pregoes" ? text(body.name, "a identificação do pregão", 120) : "";
   const number = type === "pregoes" ? text(body.number, "o número do pregão", 30) : "";
+  const expiresOn = type === "pregoes" && !preview ? expirationDate(body.expiresOn) : "";
   if (type === "pregoes" && !/^\d{1,20}\/\d{4}$/.test(number)) throw fail(400, "Informe o número do pregão no formato número/ano.");
   const seen = new Set();
   const records = items.map((item) => {
     if (!item || typeof item !== "object") throw fail(400, "Registro de importação inválido.");
     const record = {};
-    if (type !== "itens") record.supplier = supplierIdentity({ name: item.supplierName, cnpj: item.supplierCnpj });
+    if (type === "fornecedores" || (type === "pregoes" && (item.supplierName || item.supplierCnpj))) {
+      record.supplier = supplierIdentity({ name: item.supplierName, cnpj: item.supplierCnpj });
+    }
     if (type === "fornecedores") {
       const contact = { address: item.address, phone: item.phone, email: item.email, cep: item.cep,
         number: item.supplierNumber, complement: item.complement, observation: item.observation };
@@ -45,12 +49,14 @@ function validateImport(body) {
       }
     }
     if (type === "pregoes") {
+      const brand = item.brand === undefined ? "" : item.brand;
+      record.brand = typeof brand === "string" && !brand.trim() && (preview || !record.supplier) ? "" : text(brand, "a marca", 120);
       const { lot, number, quantity, price } = item;
       if (!Number.isSafeInteger(lot) || lot < 1 || !Number.isSafeInteger(number) || number < 1 ||
           typeof quantity !== "number" || !Number.isFinite(quantity) || quantity <= 0 || quantity > 1e9 ||
           Math.abs(quantity * 1000 - Math.round(quantity * 1000)) > 1e-6 ||
-          typeof price !== "number" || !Number.isFinite(price) || price < 0 || price > 1e9 ||
-          Math.abs(price * 100 - Math.round(price * 100)) > 1e-6) {
+          (((record.supplier && !preview) || price != null) && (typeof price !== "number" || !Number.isFinite(price) || price < 0 || price > 1e9 ||
+          Math.abs(price * 100 - Math.round(price * 100)) > 1e-6))) {
         throw fail(400, "Revise lote, item, quantidade e preço na prévia.");
       }
       const identity = `${lot}:${number}`;
@@ -60,7 +66,7 @@ function validateImport(body) {
     }
     return record;
   });
-  return { type, name, number, records };
+  return { type, name, number, expiresOn, records };
 }
 
 function mountImports(app, db, authenticate, allow, wrap) {
@@ -73,7 +79,7 @@ function mountImports(app, db, authenticate, allow, wrap) {
         throw fail(400, "Envie uma planilha .xlsx válida de até 5 MB.");
       }
       const result = type === "pregoes" ? await extractTenderWorkbook(req.file.buffer) : await extractCatalogWorkbook(req.file.buffer, type);
-      validateImport({ type, ...result });
+      validateImport({ type, ...result }, true);
       return res.json(result);
     }
     if (!req.file || !/\.pdf$/i.test(req.file.originalname) || req.file.buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
@@ -84,7 +90,7 @@ function mountImports(app, db, authenticate, allow, wrap) {
     res.json(result);
   }));
   app.post("/api/imports", authenticate, allow("comprador"), wrap(async (req, res) => {
-    const { type, name, number, records } = validateImport(req.body);
+    const { type, name, number, expiresOn, records } = validateImport(req.body);
     let response;
     try {
       response = await transaction(db, async (session) => {
@@ -138,14 +144,16 @@ function mountImports(app, db, authenticate, allow, wrap) {
           }
           if (type === "pregoes") entries.push({
             id: crypto.randomUUID(), itemId: product.id, description: product.name, unit: product.unit,
-            lot: record.lot, number: record.number, winnerMode: "item", supplierId: supplier.id,
-            supplierCode: supplier.code, supplierName: supplier.name, price: record.price,
+            lot: record.lot, number: record.number, winnerMode: "item",
+            ...(supplier ? { supplierId: supplier.id, supplierCode: supplier.code, supplierName: supplier.name } : {}),
+            ...(record.price != null ? { price: record.price } : {}), brand: record.brand,
             total: Math.round(record.quantity * 1000), allocations: []
           });
         }
         let tenderId = "";
         if (type === "pregoes") {
-          const tender = { id: crypto.randomUUID(), name, importKey, number, items: entries, incompleta: true, revision: 0 };
+          const tender = { id: crypto.randomUUID(), name, importKey, number, expiresOn, items: entries,
+            incompleta: entries.some((entry) => entry.supplierId && !entry.allocations.length), revision: 0 };
           await db.collection("tenders").insertOne(tender, { session });
           tenderId = tender.id;
         }

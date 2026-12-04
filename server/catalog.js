@@ -2,6 +2,7 @@
 
 const crypto = require("node:crypto");
 const { fail, transaction, reserveDepartments } = require("./departments");
+const { expirationDate, isExpirationDate, today } = require("./tender-date");
 
 const quantity = (value, allowZero = false) => {
   const scaled = value * 1000;
@@ -60,6 +61,7 @@ function catalog(db) {
   };
   const validateTender = async (body, session, existingId) => {
     const title = name(body?.name);
+    const expiresOn = expirationDate(body?.expiresOn);
     if (!Array.isArray(body?.items) || !body.items.length || body.items.length > 200) {
       throw fail(400, "Informe entre 1 e 200 itens na licitação.");
     }
@@ -83,23 +85,29 @@ function catalog(db) {
       if (itemNumbers.has(numberKey)) throw fail(400, "Há itens com o mesmo número no lote.");
       itemNumbers.add(numberKey);
       if (!["lot", "item"].includes(entry.winnerMode)) throw fail(400, "Selecione o tipo de vencedor.");
-      if (typeof entry.supplierId !== "string") throw fail(400, "Selecione o fornecedor vencedor.");
-      const supplier = await db.collection("suppliers").findOne({ id: entry.supplierId }, { session });
-      if (!supplier) throw fail(400, "Fornecedor vencedor não encontrado.");
-      if (typeof entry.price !== "number" || !Number.isFinite(entry.price) || entry.price < 0 ||
-          entry.price > 1e9 || Math.abs(entry.price * 100 - Math.round(entry.price * 100)) > 1e-6) {
+      const supplierId = entry.supplierId === undefined ? "" : entry.supplierId;
+      if (typeof supplierId !== "string") throw fail(400, "Selecione o fornecedor vencedor ou deixe o item deserto.");
+      const supplier = supplierId ? await db.collection("suppliers").findOne({ id: supplierId }, { session }) : null;
+      if (supplierId && !supplier) throw fail(400, "Fornecedor vencedor não encontrado.");
+      if ((supplier || entry.price != null) && (typeof entry.price !== "number" || !Number.isFinite(entry.price) || entry.price < 0 ||
+          entry.price > 1e9 || Math.abs(entry.price * 100 - Math.round(entry.price * 100)) > 1e-6)) {
         throw fail(400, "Informe um preço unitário válido com até duas casas decimais.");
       }
+      const rawBrand = entry.brand === undefined && !supplier ? "" : entry.brand;
+      if (typeof rawBrand !== "string" || (supplier && !rawBrand.trim()) || rawBrand.trim().length > 120) {
+        throw fail(400, "Informe a marca com até 120 caracteres.");
+      }
+      const brand = rawBrand.trim().replace(/\s+/g, " ");
       const lotWinner = lots.get(entry.lot);
-      if (lotWinner && (lotWinner.mode !== entry.winnerMode ||
+      if (supplier && lotWinner && (lotWinner.mode !== entry.winnerMode ||
           (entry.winnerMode === "lot" && lotWinner.supplierId !== entry.supplierId))) {
         throw fail(400, "O lote deve ter um único vencedor ou vencedores por item, sem misturar modalidades.");
       }
-      lots.set(entry.lot, { mode: entry.winnerMode, supplierId: entry.supplierId });
+      if (supplier) lots.set(entry.lot, { mode: entry.winnerMode, supplierId: entry.supplierId });
       const item = await items.findOne({ id: entry.itemId }, { session });
       if (!item) throw fail(400, "Um item selecionado não está cadastrado.");
       const total = quantity(entry.total);
-      if (!Array.isArray(entry.allocations) || (!entry.allocations.length && !existing?.incompleta) || entry.allocations.length > 50) {
+      if (!Array.isArray(entry.allocations) || (!entry.allocations.length && supplier && !existing?.incompleta) || entry.allocations.length > 50) {
         throw fail(400, "Informe os limites dos departamentos para cada item.");
       }
       const seen = new Set();
@@ -116,10 +124,18 @@ function catalog(db) {
       }
       entries.push({ id, itemId: item.id, description: item.name, unit: item.unit, total, allocations,
         lot: entry.lot, number: entry.number, winnerMode: entry.winnerMode,
-        supplierId: supplier.id, supplierCode: supplier.code, supplierName: supplier.name, price: entry.price });
+        ...(supplier ? { supplierId: supplier.id, supplierCode: supplier.code, supplierName: supplier.name } : {}),
+        ...(entry.price != null ? { price: entry.price } : {}), brand });
     }
     await reserveDepartments(db, [...departments], session);
     if (existingId) {
+      const desertIds = new Set(entries.filter((entry) => !entry.supplierId).map((entry) => entry.id));
+      if (desertIds.size) {
+        const linkedOrders = await orders.find({ tenderId: existingId }, { session }).toArray();
+        if (linkedOrders.some((order) => order.itens.some((item) => desertIds.has(item.tenderItemId || item.catalogItemId)))) {
+          throw fail(409, "Não é possível deixar deserto um item já utilizado em pedidos.");
+        }
+      }
       const used = await usage(existingId, session);
       for (const [key, amount] of used) {
         const match = entries.flatMap((entry) => entry.allocations.map((allocation) => ({
@@ -128,10 +144,12 @@ function catalog(db) {
         if (!match || match.limit < amount) throw fail(409, "Não é possível reduzir ou remover um limite abaixo da quantidade já solicitada.");
       }
     }
-    return { name: title, items: entries, ...(existing?.incompleta ? { incompleta: entries.some((entry) => !entry.allocations.length) } : {}) };
+    return { name: title, expiresOn, items: entries, ...(existing?.incompleta ? { incompleta: entries.some((entry) => entry.supplierId && !entry.allocations.length) } : {}) };
   };
   const publicTender = (tender) => ({
     id: tender.id, name: tender.name, ...(tender.number ? { number: tender.number } : {}),
+    ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}),
+    canCreateOrders: isExpirationDate(tender.expiresOn) && tender.expiresOn > today() && !tender.incompleta,
     ...(tender.incompleta ? { incompleta: true } : {}),
     items: tender.items.map((entry) => ({
       ...entry, total: entry.total / 1000,
@@ -149,6 +167,9 @@ function catalog(db) {
     }
     if (typeof departmentId !== "string") throw fail(400, "Selecione um departamento.");
     const tender = await lock(tenderId, session);
+    if (!previous && (!isExpirationDate(tender.expiresOn) || tender.expiresOn <= today())) {
+      throw fail(409, isExpirationDate(tender.expiresOn) ? "A licitação está expirada." : "A licitação não possui data de expiração válida.");
+    }
     if (tender.incompleta) throw fail(409, "Distribua os limites de todos os itens antes de usar este pregão.");
     const department = await db.collection("departments").findOne({ id: departmentId }, { session });
     if (!department) throw fail(400, "Departamento não encontrado.");
@@ -244,6 +265,13 @@ function catalog(db) {
       if (!result.deletedCount) throw fail(404, "Item não encontrado.");
       res.status(204).end();
     }));
+    app.get("/api/tenders/summary", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
+      const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray();
+      res.json({ today: today(), tenders: all.map((tender) => ({
+        id: tender.id, name: tender.name, ...(tender.number ? { number: tender.number } : {}),
+        ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}), ...(tender.incompleta ? { incompleta: true } : {})
+      })) });
+    }));
     app.get("/api/tenders", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray();
       const permitted = req.session.role === "solicitador" ? req.session.departmentIds : null;
@@ -266,9 +294,9 @@ function catalog(db) {
       const used = await usage(tender.id);
       res.json(tender.items.flatMap((entry) => {
         const allocation = entry.allocations.find((candidate) => candidate.departmentId === departmentId);
-        return allocation ? [{ id: entry.id || entry.itemId, itemId: entry.itemId, description: entry.description, unit: entry.unit,
+        return allocation && entry.supplierId ? [{ id: entry.id || entry.itemId, itemId: entry.itemId, description: entry.description, unit: entry.unit,
           lot: entry.lot, number: entry.number, supplierId: entry.supplierId, supplierName: entry.supplierName,
-          supplierCode: entry.supplierCode, price: entry.price,
+          supplierCode: entry.supplierCode, price: entry.price, ...(entry.brand ? { brand: entry.brand } : {}),
           available: (allocation.limit - (used.get(`${departmentId}:${entry.id || entry.itemId}`) || 0)) / 1000 }] : [];
       }));
     }));

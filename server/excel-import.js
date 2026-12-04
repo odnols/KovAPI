@@ -4,7 +4,8 @@ const ExcelJS = require("exceljs");
 const yauzl = require("yauzl");
 const { fail } = require("./departments");
 
-const headers = ["Item", "Lote", "Descrição completa", "Unidade", "Quantidade", "Preço unitário", "Fornecedor", "CPF/CNPJ"];
+const legacyHeaders = ["Item", "Lote", "Descrição completa", "Unidade", "Quantidade", "Preço unitário", "Fornecedor", "CPF/CNPJ"];
+const headers = [...legacyHeaders, "Marca"];
 const supplierHeaders = ["Fornecedor", "CPF/CNPJ", "Endereço", "Telefone", "E-mail", "CEP", "Número", "Complemento", "Observação"];
 const itemHeaders = ["Nome abreviado", "Descrição completa", "Unidade"];
 const maxExpanded = 25 * 1024 * 1024;
@@ -72,7 +73,8 @@ function checkSheet(sheet, expected, headerRow, label) {
 async function extractTenderWorkbook(buffer) {
   const workbook = await loadWorkbook(buffer);
   const sheet = workbook.getWorksheet("Pregão");
-  checkSheet(sheet, headers, 4, "pregão");
+  const hasBrand = sheet?.getRow(4).values[9] === "Marca";
+  checkSheet(sheet, hasBrand ? headers : legacyHeaders, 4, "pregão");
   const name = cellValue(sheet.getRow(1), 2, "a identificação do pregão");
   const number = cellValue(sheet.getRow(2), 2, "o número do pregão");
   const items = [];
@@ -84,16 +86,17 @@ async function extractTenderWorkbook(buffer) {
     const description = cellValue(row, 3, "a descrição");
     const unit = cellValue(row, 4, "a unidade");
     const quantity = cellValue(row, 5, "a quantidade");
-    const price = cellValue(row, 6, "o preço unitário");
-    const supplierName = cellValue(row, 7, "o fornecedor");
-    const supplierCnpj = cellValue(row, 8, "o CPF/CNPJ");
+    const price = cellValue(row, 6, "o preço unitário", true);
+    const supplierName = cellValue(row, 7, "o fornecedor", true);
+    const supplierCnpj = cellValue(row, 8, "o CPF/CNPJ", true);
+    const brand = hasBrand ? cellValue(row, 9, "a marca", true) : "";
     if (typeof item !== "number" || (lot !== "" && typeof lot !== "number") ||
-        typeof quantity !== "number" || typeof price !== "number" ||
+        typeof quantity !== "number" || (price !== "" && typeof price !== "number") ||
         typeof description !== "string" || typeof unit !== "string" ||
-        typeof supplierName !== "string" || typeof supplierCnpj !== "string") {
+        typeof supplierName !== "string" || typeof supplierCnpj !== "string" || typeof brand !== "string") {
       throw fail(400, `Revise os tipos de dados na linha ${index}: use números para item, lote, quantidade e preço; CPF/CNPJ deve ser texto.`);
     }
-    items.push({ number: item, lot: lot === "" ? 1 : lot, description, unit, quantity, price, supplierName, supplierCnpj });
+    items.push({ number: item, lot: lot === "" ? 1 : lot, description, unit, quantity, price: price === "" ? null : price, supplierName, supplierCnpj, brand });
   }
   return { name, number, items };
 }
