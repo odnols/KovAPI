@@ -265,6 +265,17 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
       itens: [{ tenderItemId: tender.items[0].id, descricao: "Produto", quantidade: 16, quantidade_entregue: 0, valor_unitario: 3 }], novos_comentarios: [] };
     assert.equal((await request("/api/orders", requester, "POST", { ...order, departmentId: departments[1] })).status, 403);
     assert.equal((await request("/api/orders", requester, "POST", { ...order, tenderId: "" })).status, 400);
+    const raceTenderResponse = await request("/api/tenders", buyer, "POST", { ...tenderData, name: "Pregão concorrente" });
+    const raceTender = await raceTenderResponse.json();
+    const raceOrder = { ...order, tenderId: raceTender.id, itens: [{ ...order.itens[0], tenderItemId: raceTender.items[0].id }] };
+    const [deleteResponse, orderResponse] = await Promise.all([
+      request(`/api/tenders/${raceTender.id}`, buyer, "DELETE"),
+      request("/api/orders", requester, "POST", raceOrder)
+    ]);
+    assert.ok((deleteResponse.status === 204 && orderResponse.status !== 201) ||
+      (deleteResponse.status === 409 && orderResponse.status === 201));
+    assert.equal(await db.collection("orders").countDocuments({ tenderId: raceTender.id }), orderResponse.status === 201 ? 1 : 0);
+    assert.equal(await db.collection("tenders").countDocuments({ id: raceTender.id }), deleteResponse.status === 204 ? 0 : 1);
     const race = await Promise.all([1, 2].map(() => request("/api/orders", requester, "POST", order)));
     assert.deepEqual(race.map((entry) => entry.status).sort(), [201, 409]);
     const saved = await race.find((entry) => entry.status === 201).json();

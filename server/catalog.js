@@ -318,6 +318,16 @@ function catalog(db) {
       });
       res.json(publicTender(tender));
     }));
+    app.delete("/api/tenders/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+      await transaction(db, async (session) => {
+        const tender = await lock(req.params.id, session);
+        if (await orders.findOne({ tenderId: tender.id }, { session })) {
+          throw fail(409, "Não é possível excluir uma licitação que possui pedidos.");
+        }
+        await tenders.deleteOne({ id: tender.id }, { session });
+      });
+      res.status(204).end();
+    }));
     app.get("/api/delivery-locations", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       res.json(await deliveryLocations.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray());
     }));

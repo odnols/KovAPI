@@ -43,7 +43,11 @@ function checkArchive(buffer) {
 }
 
 function cellValue(row, column, label, optional = false) {
-  const value = row.getCell(column).value;
+  let value = row.getCell(column).value;
+  if (value && typeof value === "object" && Array.isArray(value.richText) &&
+      value.richText.every((part) => typeof part.text === "string")) {
+    value = value.richText.map((part) => part.text).join("");
+  }
   if ((value === null || value === "") && optional) return "";
   if (typeof value !== "string" && typeof value !== "number") {
     throw fail(400, `Revise ${label} na linha ${row.number}; fórmulas e células vazias não são aceitas.`);

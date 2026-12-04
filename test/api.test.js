@@ -242,6 +242,20 @@ test("importa pregão a partir de planilha revisada e rejeita dados inseguros", 
   assert.equal(confirmed.status, 201);
   assert.equal(records.tenders.at(-1).items[0].total, 10500);
   assert.equal(records.tenders.at(-1).items[0].brand, "Marca A");
+  assert.equal(records.tenders.at(-1).name, "Pregão exemplo");
+  assert.equal(records.tenders.at(-1).number, "010/2026");
+  sheet.getCell("B1").value = { richText: [{ text: "Pregão " }, { text: "formatado", font: { bold: true } }] };
+  sheet.getCell("C5").value = { richText: [{ text: "Papel " }, { text: "A4", font: { bold: true } }] };
+  const formatted = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() });
+  assert.equal(formatted.status, 200);
+  const formattedPreview = await formatted.json();
+  assert.equal(formattedPreview.name, "Pregão formatado");
+  assert.equal(formattedPreview.number, "010/2026");
+  assert.equal(formattedPreview.items[0].description, "Papel A4");
+  sheet.getCell("C5").value = { formula: "\"Papel A4\"", result: "Papel A4" };
+  const formulaDescription = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() });
+  assert.equal(formulaDescription.status, 400);
+  sheet.getCell("C5").value = "Papel A4";
   sheet.getCell("I5").value = null;
   const blankBrand = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() });
   assert.equal((await blankBrand.json()).items[0].brand, "");
@@ -268,6 +282,19 @@ test("importa pregão a partir de planilha revisada e rejeita dados inseguros", 
   sheet.getCell("F5").value = 25.5;
   sheet.getRow(205).values = [2, 1, "Outro", "UN", 1, 1, "Fornecedor", "01234567000189"];
   assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
+});
+
+test("exclui somente licitações sem pedidos e exige permissão de comprador", async (t) => {
+  const { request, token, records } = await setup(t);
+  assert.equal((await request("/api/tenders/tender", { method: "DELETE", token: token("1") })).status, 403);
+  records.orders.push({ id: "PED-000003", tenderId: "tender", status: "concluido" });
+  assert.equal((await request("/api/tenders/tender", { method: "DELETE", token: token("2") })).status, 409);
+  assert.ok(records.tenders.some((entry) => entry.id === "tender"));
+  records.orders.pop();
+  assert.equal((await request("/api/tenders/tender", { method: "DELETE", token: token("2") })).status, 204);
+  assert.equal(records.tenders.length, 0);
+  assert.equal(records.catalogItems.length, 1);
+  assert.equal(records.suppliers.length, 1);
 });
 
 test("importa fornecedores e itens de planilhas sem sobrescrever cadastros existentes", async (t) => {
