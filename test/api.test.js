@@ -3,8 +3,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { ObjectId } = require("mongodb");
+const crypto = require("node:crypto");
+const ExcelJS = require("exceljs");
+const { headers, supplierHeaders, itemHeaders } = require("../server/excel-import");
 const { createApp } = require("../server/app");
 const { hashPassword, hashToken } = require("../server/auth");
+const { createResetMailer } = require("../server/password-reset");
+const nodemailer = require("nodemailer");
 const departmentA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const departmentB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const departmentC = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
@@ -24,21 +29,25 @@ function fakeDatabase() {
       id: `PED-00000${index + 1}`, codigo_fornecedor: character.repeat(16), versao: 1, status: "em aberto", data: "2026-12-03", data_entrega: "2026-12-14", tipo_documento: "AF", AF: "42",
       comentarios: [{ texto: "privado", autor: "bia", data: new Date().toISOString() }]
     })),
-    invoices: [], counters: [{ _id: "orders", value: 2 }],
+    invoices: [], cancellationAttachments: [], exemptionDocuments: [], notificationReads: [], deliveryLocations: [], counters: [{ _id: "orders", value: 2 }],
     departments: [
       { id: departmentA, name: "Compras", nameKey: "compras", revision: 0 },
       { id: departmentB, name: "Engenharia", nameKey: "engenharia", revision: 0 },
       { id: departmentC, name: "Saúde", nameKey: "saúde", revision: 0 }
     ],
     units: [{ id: "unit", name: "un" }],
+    suppliers: [{ id: "supplier", name: "Loja", code: "a".repeat(16), cnpj: "12345678000199", address: "Rua A", phone: "123", email: "loja@example.test" }],
     catalogItems: [{ id: "item", name: "Item", unitId: "unit", unit: "un" }],
     tenders: [{ id: "tender", name: "Pregão", revision: 0,
-      items: [{ itemId: "item", description: "Item", unit: "un", total: 1000000000,
+      items: [{ id: "item", itemId: "item", description: "Item", unit: "un", total: 1000000000,
+        lot: 1, number: 1, winnerMode: "item", supplierId: "supplier", supplierName: "Loja", supplierCode: "a".repeat(16), price: 3,
         allocations: [{ departmentId: departmentC, limit: 1000000000 }] }] }]
   };
   const matches = (item, query) => Object.entries(query).every(([key, value]) => {
+    if (key === "$or") return value.some((clause) => matches(item, clause));
     if (value && value.$gt) return item[key] > value.$gt;
     if (value && value.$in) return value.$in.includes(item[key]);
+    if (value && Object.hasOwn(value, "$exists")) return (item[key] !== undefined) === value.$exists;
     if (value instanceof ObjectId) return String(item[key]) === String(value);
     if (Array.isArray(item[key])) return item[key].includes(value);
     return item[key] === value;
@@ -66,7 +75,12 @@ function fakeDatabase() {
       },
       async insertOne(item) {
         checkCodes(null, item.codigos_documento);
-        if (name === "users" && items.some((existing) => existing.username === item.username)) {
+        if (name === "suppliers" && items.some((existing) => existing.code === item.code)) {
+          const error = new Error("duplicate key");
+          error.code = 11000;
+          throw error;
+        }
+        if (name === "users" && items.some((existing) => existing.username === item.username || (item.emailKey && existing.emailKey === item.emailKey))) {
           const error = new Error("duplicate key");
           error.code = 11000;
           throw error;
@@ -85,21 +99,45 @@ function fakeDatabase() {
         if (index >= 0) items.splice(index, 1);
         return { deletedCount: index >= 0 ? 1 : 0 };
       },
+      async deleteMany(query) {
+        let deletedCount = 0;
+        for (let index = items.length - 1; index >= 0; index--) {
+          if (matches(items[index], query)) { items.splice(index, 1); deletedCount++; }
+        }
+        return { deletedCount };
+      },
       async findOneAndUpdate(query, update, options = {}) {
         let item = items.find((candidate) => matches(candidate, query));
-        if (!item && options.upsert) { item = { ...query }; items.push(item); }
+        if (!item && options.upsert) { item = { ...query, ...(update.$setOnInsert || {}) }; items.push(item); }
         if (!item) return null;
         checkCodes(item, update.$set?.codigos_documento);
-        Object.assign(item, update.$set || {});
+        if (name === "users" && update.$set?.emailKey && items.some((other) => other !== item && other.emailKey === update.$set.emailKey)) {
+          const error = new Error("duplicate key");
+          error.code = 11000;
+          throw error;
+        }
+        for (const [key, value] of Object.entries(update.$set || {})) {
+          const parts = key.split(".");
+          if (parts.length === 1) item[key] = value;
+          else {
+            item[parts[0]] = { ...(item[parts[0]] || {}), [parts[1]]: value };
+          }
+        }
         for (const key of Object.keys(update.$unset || {})) delete item[key];
         for (const [key, value] of Object.entries(update.$inc || {})) item[key] = (item[key] || 0) + value;
         for (const [key, value] of Object.entries(update.$push || {})) {
           item[key] = [...(item[key] || []), ...(value.$each || [value])];
         }
+        for (const [key, value] of Object.entries(update.$addToSet || {})) {
+          if (!(item[key] || []).includes(value)) item[key] = [...(item[key] || []), value];
+        }
+        for (const [key, value] of Object.entries(update.$pull || {})) {
+          if (item[key]) item[key] = item[key].filter((entry) => entry !== value);
+        }
         return projected(item, options.projection);
       },
-      async updateOne(query, update) {
-        const item = await this.findOneAndUpdate(query, update);
+      async updateOne(query, update, options = {}) {
+        const item = await this.findOneAndUpdate(query, update, options);
         return { matchedCount: item ? 1 : 0 };
       }
     };
@@ -108,9 +146,9 @@ function fakeDatabase() {
   return { db: { collection: (name) => collections[name], client }, records, token };
 }
 
-async function setup(t) {
+async function setup(t, options = {}) {
   const state = fakeDatabase();
-  const server = createApp(state.db, ["http://localhost:5500"]).listen(0);
+  const server = createApp(state.db, ["http://localhost:5500"], 0, options).listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -125,9 +163,481 @@ async function setup(t) {
 const validOrder = {
   data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Pedido", fornecedor: "Loja",
   codigo_fornecedor: "a".repeat(16), AF: "42", tipo_documento: "AF", tenderId: "tender", departmentId: departmentC,
+  deliveryLocationId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
   itens: [{ catalogItemId: "item", descricao: "Item", quantidade: 5, quantidade_entregue: 2, valor_unitario: 3 }],
   novos_comentarios: []
 };
+
+function examplePdf() {
+  const lines = [
+    "Pregao Eletronico Registro de Precos n 010/2026",
+    "Para a licitante FORNECEDOR EXEMPLO, inscrita no CNPJ sob o n 12.345.678/0001-90,",
+    "ITEM DESCRICAO QUANT UNIDADE MARCA VALOR UNIT VALOR TOTAL",
+    "1", "BLOCO COM 50 FOLHAS", "5 UNIDADE MARCA R$ 20,30 R$ 101,50"
+  ];
+  const stream = `BT /F1 10 Tf 40 780 Td 14 TL ${lines.map((line) => `(${line}) Tj T*`).join(" ")} ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [0];
+  for (const [index, object] of objects.entries()) {
+    offsets.push(Buffer.byteLength(pdf));
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const start = Buffer.byteLength(pdf);
+  pdf += `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`;
+  return pdf;
+}
+
+test("prévia lê PDF localmente e exige autorização de comprador", async (t) => {
+  const { request, token } = await setup(t);
+  const file = (contents, filename = "homologacao.pdf") => {
+    const form = new FormData();
+    form.append("file", new Blob([contents]), filename);
+    return form;
+  };
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("1"), body: file(examplePdf()) })).status, 403);
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: file("inválido") })).status, 400);
+  const response = await request("/api/imports/preview", { method: "POST", token: token("2"), body: file(examplePdf()) });
+  assert.equal(response.status, 200);
+  const preview = await response.json();
+  assert.equal(preview.items.length, 1);
+  assert.equal(preview.items[0].quantity, 5);
+  assert.equal(preview.items[0].price, 20.3);
+});
+
+test("importa pregão a partir de planilha revisada e rejeita dados inseguros", async (t) => {
+  const { request, token, records } = await setup(t);
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Pregão");
+  sheet.getCell("B1").value = "Pregão exemplo";
+  sheet.getCell("B2").value = "010/2026";
+  sheet.getRow(4).values = headers;
+  sheet.getRow(5).values = [1, null, "Papel A4", "PACOTE", 10.5, 25.5, "Fornecedor", "01234567000189"];
+  const form = async (type = "pregoes", filename = "pregao.xlsx") => {
+    const data = new FormData();
+    data.append("type", type);
+    data.append("file", new Blob([await workbook.xlsx.writeBuffer()]), filename);
+    return data;
+  };
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("1"), body: await form() })).status, 403);
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("pregoes", "arquivo.pdf") })).status, 400);
+  const response = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() });
+  assert.equal(response.status, 200);
+  const preview = await response.json();
+  assert.deepEqual(preview.items[0], { number: 1, lot: 1, description: "Papel A4", unit: "PACOTE",
+    quantity: 10.5, price: 25.5, supplierName: "Fornecedor", supplierCnpj: "01234567000189" });
+  const confirmed = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "pregoes", ...preview } });
+  assert.equal(confirmed.status, 201);
+  assert.equal(records.tenders.at(-1).items[0].total, 10500);
+  sheet.getCell("H5").value = 1234567000189;
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
+  sheet.getCell("H5").value = "01234567000189";
+  sheet.getCell("F5").value = { formula: "1+1", result: 2 };
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
+  sheet.getCell("F5").value = 25.5;
+  sheet.getRow(205).values = [2, 1, "Outro", "UN", 1, 1, "Fornecedor", "01234567000189"];
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
+});
+
+test("importa fornecedores e itens de planilhas sem sobrescrever cadastros existentes", async (t) => {
+  const { request, token, records } = await setup(t);
+  const workbook = new ExcelJS.Workbook();
+  const suppliers = workbook.addWorksheet("Fornecedores");
+  suppliers.getRow(1).values = supplierHeaders;
+  suppliers.getRow(2).values = ["Fornecedor novo", "01234567000189", "Rua A", "11999999999", "novo@example.test",
+    "01001000", 123, "Sala 1", "Observação"];
+  suppliers.getRow(3).values = ["Fornecedor incompleto", "98765432000100"];
+  const form = async (type) => {
+    const data = new FormData();
+    data.append("type", type);
+    data.append("file", new Blob([await workbook.xlsx.writeBuffer()]), `${type}.xlsx`);
+    return data;
+  };
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("1"), body: await form("fornecedores") })).status, 403);
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("itens") })).status, 400);
+  let response = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("fornecedores") });
+  assert.equal(response.status, 200);
+  let preview = await response.json();
+  assert.equal(preview.items[0].supplierCnpj, "01234567000189");
+  assert.equal(preview.items[0].supplierNumber, "123");
+  response = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "fornecedores", ...preview } });
+  assert.equal(response.status, 201);
+  const supplier = records.suppliers.find((entry) => entry.cnpj === "01234567000189");
+  assert.equal(supplier.address, "Rua A");
+  assert.equal(supplier.cep, "01001-000");
+  assert.equal(supplier.number, "123");
+  assert.equal(supplier.observation, "Observação");
+  assert.equal(records.suppliers.find((entry) => entry.cnpj === "98765432000100").address, "");
+  preview.items[0].address = "Endereço diferente";
+  await request("/api/imports", { method: "POST", token: token("2"), body: { type: "fornecedores", ...preview } });
+  assert.equal(supplier.address, "Rua A");
+  suppliers.getCell("B2").value = 1234567000189;
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("fornecedores") })).status, 400);
+  suppliers.getCell("B2").value = "01234567000189";
+  suppliers.getCell("E2").value = "email inválido";
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("fornecedores") })).status, 400);
+  suppliers.getCell("E2").value = null;
+  suppliers.getCell("C2").value = null;
+  suppliers.getCell("D2").value = null;
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("fornecedores") })).status, 400);
+
+  const items = workbook.addWorksheet("Itens");
+  items.getRow(1).values = itemHeaders;
+  items.getRow(2).values = ["Papel A4", "Papel sulfite branco tamanho A4", "PACOTE"];
+  response = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("itens") });
+  assert.equal(response.status, 200);
+  preview = await response.json();
+  response = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "itens", ...preview } });
+  assert.equal(response.status, 201);
+  assert.equal(records.catalogItems.find((item) => item.description === "Papel sulfite branco tamanho A4").name, "Papel A4");
+  items.getCell("A2").value = { formula: "\"Papel\"", result: "Papel" };
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("itens") })).status, 400);
+  items.getCell("A2").value = "Papel A4";
+  items.getRow(202).values = ["Outro", "Outro item", "UN"];
+  assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("itens") })).status, 400);
+});
+
+test("importação reutiliza cadastros e mantém pregão indisponível até distribuir todos os limites", async (t) => {
+  const { request, token, records } = await setup(t);
+  const doc = "12345678000190";
+  const code = crypto.createHash("sha256").update(`CNPJ:${doc}`).digest("hex").slice(0, 16);
+  records.suppliers.push({ id: "existing", name: "Fornecedor cadastrado", cnpj: doc, code, address: "Rua", phone: "1", email: "a@example.test" });
+  const first = { lot: 1, number: 1, description: "Item", unit: "un", quantity: 5, price: 3,
+    supplierName: "Outro nome no PDF", supplierCnpj: doc };
+  const second = { lot: 1, number: 2, description: "Produto novo", unit: "CAIXA", quantity: 4, price: 7,
+    supplierName: "Novo fornecedor", supplierCnpj: "98765432000100" };
+  const payload = { type: "pregoes", name: "Pregão 010/2026", number: "010/2026", items: [first, second] };
+  assert.equal((await request("/api/imports", { method: "POST", token: token("1"), body: payload })).status, 403);
+  const result = await request("/api/imports", { method: "POST", token: token("2"), body: payload });
+  assert.equal(result.status, 201);
+  const summary = await result.json();
+  assert.deepEqual([summary.suppliers, summary.units, summary.items], [1, 1, 1]);
+  assert.equal(records.suppliers.find((supplier) => supplier.id === "existing").name, "Fornecedor cadastrado");
+  assert.equal(records.suppliers.find((supplier) => supplier.cnpj === second.supplierCnpj).address, "");
+  const tender = records.tenders.find((entry) => entry.id === summary.tenderId);
+  assert.equal(tender.incompleta, true);
+  assert.equal(tender.items[0].itemId, "item");
+  assert.equal((await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: token("2") })).status, 409);
+  assert.equal((await request("/api/orders", { method: "POST", token: token("1"), body: {
+    ...validOrder, tenderId: tender.id, fornecedor: "Fornecedor cadastrado", codigo_fornecedor: code, AF: "",
+    itens: [{ tenderItemId: tender.items[0].id, descricao: "Item", quantidade: 1, quantidade_entregue: 0, valor_unitario: 3 }]
+  } })).status, 409);
+  assert.ok(!(await (await request("/api/tenders", { token: token("1") })).json()).some((entry) => entry.id === tender.id));
+  assert.equal((await request("/api/imports", { method: "POST", token: token("2"), body: payload })).status, 409);
+  assert.equal((await request("/api/imports", { method: "POST", token: token("2"),
+    body: { ...payload, name: "Outro nome", number: "10/2026" } })).status, 409);
+  const edit = { name: tender.name, items: tender.items.map((entry, index) => ({
+    ...entry, total: entry.total / 1000, allocations: index === 0 ? [{ departmentId: departmentC, limit: 5 }] : []
+  })) };
+  assert.equal((await request(`/api/tenders/${tender.id}`, { method: "PUT", token: token("2"), body: edit })).status, 200);
+  assert.equal((await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: token("2") })).status, 409);
+  edit.items[1].allocations = [{ departmentId: departmentC, limit: 4 }];
+  assert.equal((await request(`/api/tenders/${tender.id}`, { method: "PUT", token: token("2"), body: edit })).status, 200);
+  assert.equal((await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: token("1") })).status, 200);
+  const suppliersOnly = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "fornecedores", items: [first, second] } });
+  assert.equal((await suppliersOnly.json()).suppliers, 0);
+  const itemsOnly = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "itens", items: [first, second] } });
+  assert.equal((await itemsOnly.json()).items, 0);
+});
+
+test("importação isolada cria apenas os fornecedores ou itens selecionados", async (t) => {
+  const { request, token, records } = await setup(t);
+  const record = { description: "Produto diferente", unit: "PACOTE",
+    supplierName: "Fornecedor novo", supplierCnpj: "98765432000100" };
+  const supplierResponse = await request("/api/imports", { method: "POST", token: token("2"),
+    body: { type: "fornecedores", items: [record, record] } });
+  assert.equal(supplierResponse.status, 201);
+  assert.deepEqual(await supplierResponse.json(), { suppliers: 1, units: 0, items: 0, tenderId: "" });
+  assert.equal(records.catalogItems.length, 1);
+  const itemResponse = await request("/api/imports", { method: "POST", token: token("2"),
+    body: { type: "itens", items: [record, record] } });
+  assert.equal(itemResponse.status, 201);
+  assert.deepEqual(await itemResponse.json(), { suppliers: 0, units: 1, items: 1, tenderId: "" });
+  assert.equal(records.suppliers.length, 2);
+  const saved = records.catalogItems.find((item) => item.description === record.description);
+  assert.equal(saved.unit, "PACOTE");
+});
+
+test("notificações respeitam participação, acesso, autor e leitura individual", async (t) => {
+  const { request, token, records } = await setup(t);
+  const created = await (await request("/api/orders", { method: "POST", token: token("1"),
+    body: { ...validOrder, AF: "", novos_comentarios: ["Comentário anterior à liberação"] } })).json();
+  const id = created.id;
+  assert.equal((await (await request("/api/notifications", { token: token("2") })).json()).unread, 0);
+  const status = await request(`/api/orders/${id}/status`, { method: "PATCH", token: token("2"),
+    body: { status: "em aberto", versao: 1, tipo_documento: "AF", AF: "22" } });
+  assert.equal(status.status, 200);
+  const supplierNotifications = await (await request("/api/notifications", { token: token("3") })).json();
+  assert.equal(supplierNotifications.unread, 1);
+  assert.match(supplierNotifications.events[0].text, /liberado/);
+  assert.equal((await (await request("/api/notifications", { token: token("2") })).json()).unread, 0);
+  const creatorNotifications = await (await request("/api/notifications", { token: token("1") })).json();
+  assert.equal(creatorNotifications.unread, 1);
+  const eventId = creatorNotifications.events[0].id;
+  assert.equal((await request(`/api/orders/${id}/notifications/${eventId}/read`, { method: "POST", token: token("1") })).status, 204);
+  assert.equal((await request(`/api/orders/${id}/notifications/${eventId}/read`, { method: "POST", token: token("1") })).status, 204);
+  assert.equal(records.notificationReads.length, 1);
+  assert.equal((await (await request("/api/notifications", { token: token("1") })).json()).unread, 0);
+  assert.equal((await (await request("/api/notifications", { token: token("3") })).json()).unread, 1);
+  assert.equal((await request(`/api/orders/${id}/notifications/${eventId}/read`, { method: "POST", token: token("2") })).status, 404);
+  assert.equal((await request(`/api/orders/${id}/follow`, { method: "PUT", token: token("3"), body: { following: false } })).status, 200);
+  assert.equal((await (await request("/api/notifications", { token: token("3") })).json()).unread, 0);
+  const comment = await request(`/api/orders/${id}/comments`, { method: "POST", token: token("1"), body: { texto: "Mensagem nova" } });
+  assert.equal(comment.status, 201);
+  assert.equal((await (await request("/api/notifications", { token: token("2") })).json()).unread, 1);
+  assert.equal((await (await request("/api/notifications", { token: token("3") })).json()).unread, 0);
+  assert.equal((await request(`/api/orders/${id}/follow`, { method: "PUT", token: token("3"), body: { following: true } })).status, 200);
+  assert.equal((await (await request(`/api/orders/${id}/follow`, { token: token("3") })).json()).following, true);
+  assert.equal((await (await request("/api/notifications", { token: token("3") })).json()).unread, 0);
+  assert.equal((await request(`/api/orders/${id}/follow`, { method: "PUT", token: token("3"), body: { following: false } })).status, 200);
+  await request(`/api/orders/${id}/comments`, { method: "POST", token: token("3"), body: { texto: "Representante voltou" } });
+  assert.equal((await (await request(`/api/orders/${id}/follow`, { token: token("3") })).json()).following, true);
+  assert.equal((await (await request("/api/notifications", { token: token("3") })).json()).unread, 0);
+  await request(`/api/orders/${id}/comments`, { method: "POST", token: token("1"), body: { texto: "Após retorno" } });
+  assert.equal((await (await request("/api/notifications", { token: token("3") })).json()).unread, 1);
+});
+
+test("notificações mantêm contagem completa e não permitem acompanhar pedido inacessível", async (t) => {
+  const { request, token, records } = await setup(t);
+  const pending = await (await request("/api/orders", { method: "POST", token: token("1"), body: { ...validOrder, AF: "" } })).json();
+  assert.equal((await request(`/api/orders/${pending.id}/follow`, { method: "PUT", token: token("3"), body: { following: true } })).status, 404);
+  const order = records.orders.find((entry) => entry.id === pending.id);
+  for (let index = 0; index < 101; index++) order.comentarios.push({
+    notificationId: crypto.randomUUID(), notificationActor: "bia", texto: `Evento ${index}`, data: new Date().toISOString()
+  });
+  const result = await (await request("/api/notifications", { token: token("1") })).json();
+  assert.equal(result.unread, 101);
+  assert.equal(result.events.length, 100);
+  assert.equal((await request(`/api/orders/${pending.id}/notifications/${result.events[0].id}/read`, { method: "POST", token: token("3") })).status, 404);
+  assert.equal((await request(`/api/orders/${pending.id}/notifications/${result.events[0].id}/read`, { method: "POST", token: token("1") })).status, 204);
+  const next = await (await request("/api/notifications", { token: token("1") })).json();
+  assert.equal(next.unread, 100);
+  assert.equal(next.events.filter((entry) => !entry.read).length, 100);
+});
+
+test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isoladas", async (t) => {
+  const { request, token, records } = await setup(t);
+  const location = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  records.deliveryLocations.push({ id: location, name: "Almoxarifado" });
+  records.catalogItems.push({ id: "item2", name: "Outro", unit: "un", unitId: "unit" });
+  records.suppliers.push({ id: "supplier2", name: "Outro fornecedor", code: "b".repeat(16) });
+  records.users.push({ username: "outro", role: "solicitador", departmentIds: [departmentA] });
+  records.sessions.push({ username: "outro", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
+  const input = {
+    data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa", departmentId: departmentC,
+    deliveryLocationId: location, novos_comentarios: [],
+    itens: ["item", "item2"].map((id) => ({ catalogItemId: id, descricao: "Item",
+      quantidade: 2, quantidade_entregue: 0, valor_unitario: 3 }))
+  };
+  const form = (omit) => {
+    const data = new FormData();
+    data.append("order", JSON.stringify(input));
+    for (const kind of ["termo", "reserva", "demanda"]) {
+      if (kind !== omit) data.append(kind, new Blob(["%PDF-1.4 teste"]), `${kind}.pdf`);
+    }
+    return data;
+  };
+  assert.equal((await request("/api/exemptions", { method: "POST", token: token("1"), body: form("demanda") })).status, 400);
+  const invalidPdf = form("termo");
+  invalidPdf.append("termo", new Blob(["não é PDF"]), "termo.pdf");
+  assert.equal((await request("/api/exemptions", { method: "POST", token: token("1"), body: invalidPdf })).status, 400);
+  const createdResponse = await request("/api/exemptions", { method: "POST", token: token("1"), body: form() });
+  assert.equal(createdResponse.status, 201);
+  const created = await createdResponse.json();
+  assert.equal(created.status, "pendente");
+  assert.equal((await request(`/api/exemptions/${created.id}/documents`, { token: token("4") })).status, 404);
+  assert.equal((await request(`/api/exemptions/${created.id}/documents`, { token: token("3") })).status, 403);
+  assert.equal((await (await request(`/api/exemptions/${created.id}/documents`, { token: token("1") })).json()).length, 3);
+  const doc = await request(`/api/exemptions/${created.id}/documents/termo`, { token: token("2") });
+  assert.equal(await doc.text(), "%PDF-1.4 teste");
+  const formalization = { versao: 1, supplierId: "supplier", tipo_documento: "AF", AF: "99", itens: [{ codigo: 1, preco: 4 }] };
+  assert.equal((await request(`/api/exemptions/${created.id}/formalizations`, { method: "POST", token: token("2"), body: formalization })).status, 409);
+  assert.equal((await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: token("2"),
+    body: { versao: 1, status: "em aberto", tipo_documento: "AF", AF: "99" } })).status, 400);
+  const approved = await request(`/api/exemptions/${created.id}/decision`, { method: "PATCH", token: token("2"),
+    body: { versao: 1, decision: "aprovado" } });
+  assert.equal(approved.status, 200);
+  formalization.versao = 2;
+  const first = await request(`/api/exemptions/${created.id}/formalizations`, { method: "POST", token: token("2"), body: formalization });
+  assert.equal(first.status, 201);
+  const child = await first.json();
+  assert.equal(child.itens.length, 1);
+  const creatorEvents = (await (await request("/api/notifications", { token: token("1") })).json()).events;
+  assert.ok(creatorEvents.some((entry) => entry.orderId === created.id && /aprovado/.test(entry.text)));
+  assert.ok(creatorEvents.some((entry) => entry.orderId === child.id && /gerada/.test(entry.text)));
+  assert.ok((await (await request("/api/notifications", { token: token("3") })).json()).events.some((entry) => entry.orderId === child.id));
+  assert.equal(child.itens[0].valor_unitario, 4);
+  assert.notEqual(child.codigo_publico, child.codigo_fornecedor);
+  assert.equal(child.codigo_publico.length, 32);
+  assert.equal((await request(`/api/orders/${child.id}`, { method: "PUT", token: token("2"), body: {
+    ...validOrder, versao: 1
+  } })).status, 400);
+  assert.equal((await request(`/api/exemptions/${created.id}/formalizations`, { method: "POST", token: token("2"), body: formalization })).status, 409);
+  const second = await request(`/api/exemptions/${created.id}/formalizations`, { method: "POST", token: token("2"), body: {
+    versao: 3, supplierId: "supplier2", tipo_documento: "AF", AF: "100", itens: [{ codigo: 2, preco: 5 }]
+  } });
+  assert.equal(second.status, 201);
+  assert.equal(records.orders.find((order) => order.id === created.id).status, "formalizado");
+  const supplierOrders = await (await request("/api/orders", { token: token("3") })).json();
+  assert.ok(supplierOrders.some((order) => order.id === child.id));
+  assert.ok(!supplierOrders.some((order) => order.id === created.id || order.fornecedor === "Outro fornecedor"));
+  const oldLink = await (await request(`/api/orders?code=${child.codigo_fornecedor}`)).json();
+  assert.ok(!oldLink.some((order) => order.id === child.id));
+  const publicOrders = await (await request(`/api/orders?code=${child.codigo_publico}`)).json();
+  assert.equal(publicOrders.length, 1);
+  assert.equal(publicOrders[0].id, child.id);
+  assert.equal(publicOrders[0].comentarios, undefined);
+  const rejected = await (await request("/api/exemptions", { method: "POST", token: token("1"), body: form() })).json();
+  assert.equal((await request(`/api/exemptions/${rejected.id}/decision`, { method: "PATCH", token: token("2"),
+    body: { versao: 1, decision: "indeferido" } })).status, 200);
+  assert.equal((await request(`/api/exemptions/${rejected.id}/decision`, { method: "PATCH", token: token("2"),
+    body: { versao: 2, decision: "aprovado" } })).status, 409);
+  assert.equal((await request(`/api/exemptions/${rejected.id}/formalizations`, { method: "POST", token: token("2"),
+    body: { ...formalization, versao: 2 } })).status, 409);
+  const item = await request("/api/catalog-items", { method: "POST", token: token("1"), body: {
+    name: "Produto novo", abbreviation: "Produto novo", unitId: "unit", description: "Descrição"
+  } });
+  assert.equal(item.status, 201);
+  input.departmentId = departmentB;
+  assert.equal((await request("/api/exemptions", { method: "POST", token: token("2"), body: form() })).status, 201);
+  assert.equal((await request(`/api/departments/${departmentB}`, { method: "DELETE", token: token("2") })).status, 409);
+});
+
+test("fornecedor cadastrado associa representantes somente após aprovação", async (t) => {
+  const { request, token, records } = await setup(t);
+  const buyer = token("2");
+  const input = { name: "Fornecedor novo", cnpj: "12.345.678/0001-90", address: "Rua A, 10", phone: "11999999999", email: "empresa@example.test" };
+  const created = await request("/api/suppliers", { method: "POST", token: buyer, body: input });
+  assert.equal(created.status, 201);
+  const supplier = await created.json();
+  assert.equal((await request("/api/suppliers", { method: "POST", token: buyer, body: input })).status, 409);
+  const registration = { username: "representante", email: "representante@example.test", displayName: "Representante", password: "senha longa segura", role: "fornecedor", supplierCode: supplier.code };
+  const missing = { ...registration, username: "semfornecedor", email: "semfornecedor@example.test", supplierCode: "b".repeat(16) };
+  assert.equal((await request("/api/register", { method: "POST", body: missing })).status, 201);
+  assert.equal((await request("/api/registrations/semfornecedor", { method: "PATCH", token: buyer, body: { decision: "approved" } })).status, 400);
+  assert.equal((await request("/api/register", { method: "POST", body: registration })).status, 201);
+  let list = await (await request("/api/suppliers", { token: buyer })).json();
+  assert.equal(list.find((s) => s.id === supplier.id).representativeCount, 0);
+  assert.equal((await request("/api/registrations/representante", { method: "PATCH", token: buyer, body: { decision: "approved" } })).status, 200);
+  list = await (await request("/api/suppliers", { token: buyer })).json();
+  assert.equal(list.find((s) => s.id === supplier.id).representativeCount, 1);
+  records.users.push({ username: "segundo", role: "fornecedor", supplierCode: supplier.code, accountStatus: "approved" });
+  list = await (await request("/api/suppliers", { token: buyer })).json();
+  assert.equal(list.find((s) => s.id === supplier.id).representativeCount, 2);
+  assert.equal((await request("/api/suppliers", { token: token("1") })).status, 403);
+});
+
+test("fornecedor com CPF pode ser cadastrado e vinculado a representante aprovado", async (t) => {
+  const { request, token } = await setup(t);
+  const buyer = token("2");
+  const input = { name: "Fornecedor", cnpj: "123.456.789-01", address: "Rua A", phone: "123", email: "empresa@example.test" };
+  const response = await request("/api/suppliers", { method: "POST", token: buyer, body: input });
+  assert.equal(response.status, 201);
+  const supplier = await response.json();
+  assert.equal(supplier.cnpj, "12345678901");
+  assert.equal(supplier.code, crypto.createHash("sha256").update("CPF:12345678901").digest("hex").slice(0, 16));
+  assert.equal((await request("/api/suppliers", { method: "POST", token: buyer, body: { ...input, cnpj: "12345678901" } })).status, 409);
+  assert.equal((await request(`/api/suppliers/${supplier.id}`, { method: "PATCH", token: buyer, body: { ...input, cnpj: "12345678902" } })).status, 400);
+  assert.equal((await request("/api/register", { method: "POST", body: { username: "representante", email: "representante@example.test", displayName: "Representante",
+    password: "senha longa segura", role: "fornecedor", supplierCode: supplier.code } })).status, 201);
+  const pending = await (await request("/api/registrations", { token: buyer })).json();
+  assert.equal(pending.find((registration) => registration.username === "representante").supplierCnpj, "12345678901");
+  assert.equal((await request("/api/registrations/representante", { method: "PATCH", token: buyer, body: { decision: "approved" } })).status, 200);
+});
+
+test("dados do representante são aplicados ao fornecedor apenas na aprovação", async (t) => {
+  const { request, token, records } = await setup(t);
+  const buyer = token("2");
+  records.suppliers[0].observation = "Manter";
+  const contact = { cep: "12345678", number: "10", address: "Rua B", complement: "Sala 2", phone: "456", email: "NOVO@example.test" };
+  const input = { username: "novo", email: "novo@example.test", displayName: "Representante", password: "senha longa segura", role: "fornecedor", supplierCode: "a".repeat(16), supplierContact: contact };
+  assert.equal((await request("/api/register", { method: "POST", body: { ...input, supplierContact: { ...contact, cep: "123" } } })).status, 400);
+  assert.equal((await request("/api/register", { method: "POST", body: { ...input, supplierContact: { ...contact, email: "invalido" } } })).status, 400);
+  assert.equal((await request("/api/register", { method: "POST", body: { ...input, supplierContact: { ...contact, observation: "indevida" } } })).status, 400);
+  assert.equal((await request("/api/register", { method: "POST", body: input })).status, 201);
+  assert.equal(records.suppliers[0].address, "Rua A");
+  assert.equal((await request("/api/login", { method: "POST", body: { username: "novo", password: input.password } })).status, 403);
+  assert.equal((await request("/api/registrations", { token: token("1") })).status, 403);
+  const pending = await (await request("/api/registrations", { token: buyer })).json();
+  assert.deepEqual(pending.find((user) => user.username === "novo").supplierContact,
+    { ...contact, cep: "12345-678", email: "novo@example.test" });
+  assert.equal((await request("/api/register", { method: "POST", body: { ...input, username: "recusado", email: "recusado@example.test" } })).status, 201);
+  assert.equal((await request("/api/registrations/recusado", { method: "PATCH", token: buyer, body: { decision: "rejected" } })).status, 200);
+  assert.equal(records.suppliers[0].address, "Rua A");
+  assert.equal((await request("/api/registrations/novo", { method: "PATCH", token: buyer, body: { decision: "approved" } })).status, 200);
+  assert.deepEqual(Object.fromEntries(Object.keys(contact).map((key) => [key, records.suppliers[0][key]])),
+    { ...contact, cep: "12345-678", email: "novo@example.test" });
+  assert.equal(records.suppliers[0].observation, "Manter");
+  assert.equal((await request("/api/login", { method: "POST", body: { username: "novo", password: input.password } })).status, 200);
+});
+
+test("fornecedor salva e atualiza CEP, número e observação sem perder dados em clientes antigos", async (t) => {
+  const { request, token } = await setup(t);
+  const buyer = token("2");
+  const input = { name: "Empresa", cnpj: "12.345.678/0001-90", address: "Rua A", phone: "123", email: "empresa@example.test",
+    cep: "12345678", number: " S/N ", observation: " Entrada lateral\nFundos " };
+  for (const invalid of [{ cep: "1234" }, { cep: null }, { number: 123 }, { observation: "a".repeat(501) }]) {
+    assert.equal((await request("/api/suppliers", { method: "POST", token: buyer, body: { ...input, ...invalid } })).status, 400);
+  }
+  const created = await (await request("/api/suppliers", { method: "POST", token: buyer, body: input })).json();
+  assert.deepEqual([created.cep, created.number, created.observation], ["12345-678", "S/N", "Entrada lateral\nFundos"]);
+  const legacyUpdate = { name: input.name, cnpj: input.cnpj, address: input.address, phone: "456", email: input.email };
+  const updated = await (await request(`/api/suppliers/${created.id}`, { method: "PATCH", token: buyer, body: legacyUpdate })).json();
+  assert.deepEqual([updated.cep, updated.number, updated.observation], ["12345-678", "S/N", "Entrada lateral\nFundos"]);
+  const changed = await (await request(`/api/suppliers/${created.id}`, { method: "PATCH", token: buyer,
+    body: { ...legacyUpdate, cep: "", number: "20", observation: "" } })).json();
+  assert.deepEqual([changed.cep, changed.number, changed.observation], ["", "20", ""]);
+});
+
+test("licitação distingue produtos repetidos e exige vencedor e preço no pedido", async (t) => {
+  const { request, token } = await setup(t);
+  const buyer = token("2"), requester = token("1");
+  const first = { itemId: "item", lot: 1, number: 1, winnerMode: "item", supplierId: "supplier", price: 3, total: 10,
+    allocations: [{ departmentId: departmentC, limit: 10 }] };
+  const second = { ...first, lot: 2, price: 5, total: 20, allocations: [{ departmentId: departmentC, limit: 20 }] };
+  const response = await request("/api/tenders", { method: "POST", token: buyer, body: { name: "Nova licitação", items: [first, second] } });
+  assert.equal(response.status, 201);
+  const tender = await response.json();
+  assert.notEqual(tender.items[0].id, tender.items[1].id);
+  const badLot = { ...second, lot: 1, number: 2, winnerMode: "lot" };
+  assert.equal((await request("/api/tenders", { method: "POST", token: buyer, body: { name: "Inválida", items: [first, badLot] } })).status, 400);
+  const order = { ...validOrder, tenderId: tender.id, AF: "", itens: [{ ...validOrder.itens[0], tenderItemId: tender.items[1].id, valor_unitario: 5 }] };
+  assert.equal((await request("/api/orders", { method: "POST", token: requester, body: { ...order, codigo_fornecedor: "b".repeat(16) } })).status, 400);
+  assert.equal((await request("/api/orders", { method: "POST", token: requester, body: { ...order, itens: [{ ...order.itens[0], valor_unitario: 3 }] } })).status, 400);
+  assert.equal((await request("/api/orders", { method: "POST", token: requester, body: order })).status, 201);
+  const availability = await (await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: requester })).json();
+  assert.deepEqual(availability.map((item) => item.available), [10, 15]);
+});
+
+test("regularização preserva consumo anterior e bloqueia fornecedor sem cadastro", async (t) => {
+  const { request, token, records } = await setup(t);
+  const buyer = token("2"), requester = token("1");
+  const entry = records.tenders[0].items[0];
+  delete entry.id;
+  delete entry.supplierId;
+  delete entry.supplierCode;
+  delete entry.supplierName;
+  delete entry.price;
+  assert.equal((await request("/api/orders", { method: "POST", token: requester, body: validOrder })).status, 400);
+  records.orders.push({ id: "PED-000009", tenderId: "tender", departmentId: departmentC,
+    itens: [{ catalogItemId: "item", quantidade: 4 }] });
+  const regularized = { id: "item", itemId: "item", lot: 1, number: 1, winnerMode: "item", supplierId: "supplier", price: 3,
+    total: 10, allocations: [{ departmentId: departmentC, limit: 10 }] };
+  const response = await request("/api/tenders/tender", { method: "PUT", token: buyer, body: { name: "Regularizada", items: [regularized] } });
+  assert.equal(response.status, 200);
+  const availability = await (await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: requester })).json();
+  assert.equal(availability[0].available, 6);
+  records.suppliers.length = 0;
+  assert.equal((await request("/api/me", { token: token("3") })).status, 403);
+});
 
 test("consulta pública exige código e não revela mensagens", async (t) => {
   const { request } = await setup(t);
@@ -139,6 +649,30 @@ test("consulta pública exige código e não revela mensagens", async (t) => {
   assert.equal("comentarios" in orders[0], false);
   assert.equal((await request("/api/orders/PED-000001/invoices")).status, 401);
   assert.equal((await request("/api/orders", { method: "POST", body: validOrder })).status, 401);
+});
+
+test("solicitador acessa pedidos não enviados somente dos seus departamentos", async (t) => {
+  const { request, token, records } = await setup(t);
+  const requester = token("1"), buyer = token("2");
+  const invoiceId = new ObjectId();
+  records.orders.push(
+    { id: "PED-000003", status: "pendente", departmentId: departmentC, comentarios: [] },
+    { id: "PED-000004", status: "pendente", departmentId: departmentA, comentarios: [] },
+    { id: "PED-000005", status: "indeferido", departmentId: departmentA, comentarios: [] },
+    { id: "PED-000006", status: "sem dinheiro", comentarios: [] }
+  );
+  records.invoices.push({ _id: invoiceId, orderId: "PED-000004", filename: "nota.pdf", data: Buffer.from("privado") });
+  const visible = await (await request("/api/orders", { token: requester })).json();
+  assert.deepEqual(visible.map((order) => order.id), ["PED-000001", "PED-000002", "PED-000003"]);
+  const buyerOrders = await (await request("/api/orders", { token: buyer })).json();
+  assert.equal(buyerOrders.length, 6);
+  for (const id of ["PED-000004", "PED-000005", "PED-000006"]) {
+    assert.equal((await request(`/api/orders/${id}/comments`, { method: "POST", token: requester, body: { texto: "teste" } })).status, 404);
+    assert.equal((await request(`/api/orders/${id}/invoices`, { token: requester })).status, 404);
+  }
+  assert.equal((await request(`/api/orders/PED-000004/invoices/${invoiceId}`, { token: requester })).status, 404);
+  assert.equal((await request("/api/orders/PED-000003/comments", { method: "POST", token: requester, body: { texto: "permitido" } })).status, 201);
+  assert.equal((await request("/api/orders/PED-000004/comments", { method: "POST", token: buyer, body: { texto: "permitido" } })).status, 201);
 });
 
 test("perfil da sessão é informado somente a usuários autenticados", async (t) => {
@@ -247,6 +781,154 @@ test("fornecedor e consulta pública acessam pedidos somente após liberação",
   assert.equal((await (await request("/api/orders", { token: supplier })).json()).some((item) => item.id === created.id), true);
 });
 
+test("representante atualiza entregas somente do seu pedido aberto e registra eventos", async (t) => {
+  const { request, token, records } = await setup(t);
+  const buyer = token("2"), supplier = token("3"), requester = token("1");
+  records.tenders[0].items[0].lot = 3;
+  records.tenders[0].items[0].number = 8;
+  const created = await (await request("/api/orders", { method: "POST", token: requester, body: { ...validOrder, AF: "" } })).json();
+  assert.deepEqual([created.itens[0].number, created.itens[0].lot], [8, 3]);
+  records.tenders[0].items[0].number = 9;
+  records.tenders[0].items[0].lot = 4;
+  const path = `/api/orders/${created.id}`;
+  const payload = { versao: 1, itens: [{ codigo: 1, quantidade_entregue: 4 }] };
+  assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: payload })).status, 409);
+  assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: requester, body: payload })).status, 403);
+  assert.equal((await request(`${path}/status`, { method: "PATCH", token: buyer, body: { status: "em aberto", versao: 1, AF: "777" } })).status, 200);
+  for (const itens of [[{ codigo: 1, quantidade_entregue: 6 }], [{ codigo: 2, quantidade_entregue: 1 }],
+    [{ codigo: 1, quantidade_entregue: 2 }, { codigo: 1, quantidade_entregue: 3 }]]) {
+    assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: { versao: 2, itens } })).status, 400);
+  }
+  const response = await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: { ...payload, versao: 2 } });
+  assert.equal(response.status, 200);
+  const updated = await response.json();
+  assert.deepEqual([updated.itens[0].quantidade_entregue, updated.valor_entregue, updated.valor_aberto], [4, 12, 3]);
+  assert.equal(updated.comentarios.at(-1).categoria, "fornecedor");
+  assert.match(updated.comentarios.at(-1).texto, /Item 8, Lote 3: 2 → 4.*Loja Exemplo/);
+  assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: { ...payload, versao: 2 } })).status, 409);
+  assert.equal((await request(`${path}/status`, { method: "PATCH", token: buyer, body: { status: "concluido", versao: 3 } })).status, 200);
+  assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: { ...payload, versao: 4 } })).status, 409);
+  assert.equal((await request("/api/orders/PED-000002/delivery", { method: "PATCH", token: supplier, body: payload })).status, 409);
+});
+
+test("eventos de pedidos antigos consultam a licitação ou indicam lote indisponível", async (t) => {
+  const { request, token, records } = await setup(t);
+  const item = { codigo: 1, descricao: "Item", quantidade: 5, quantidade_entregue: 2, valor_unitario: 3, tenderItemId: "item" };
+  records.tenders[0].items[0].number = 14;
+  records.tenders[0].items[0].lot = 7;
+  records.orders.push({ id: "PED-000003", status: "em aberto", versao: 1, codigo_fornecedor: "a".repeat(16),
+    tenderId: "tender", itens: [item], comentarios: [] });
+  records.orders.push({ id: "PED-000004", status: "em aberto", versao: 1, codigo_fornecedor: "a".repeat(16),
+    itens: [item], comentarios: [] });
+  const payload = { versao: 1, itens: [{ codigo: 1, quantidade_entregue: 3 }] };
+  const linked = await (await request("/api/orders/PED-000003/delivery", { method: "PATCH", token: token("3"), body: payload })).json();
+  assert.match(linked.comentarios[0].texto, /Item 14, Lote 7: 2 → 3/);
+  const legacy = await (await request("/api/orders/PED-000004/delivery", { method: "PATCH", token: token("3"), body: payload })).json();
+  assert.match(legacy.comentarios[0].texto, /Item do pedido 1, Lote não informado: 2 → 3/);
+});
+
+test("cancelamentos aprovados alteram entrega e devolvem saldo somente quando o comprador escolhe", async (t) => {
+  const { request, token, records } = await setup(t);
+  const requester = token("1"), buyer = token("2"), supplier = token("3");
+  records.tenders[0].items[0].allocations[0].limit = 10000;
+  const created = await (await request("/api/orders", { method: "POST", token: requester, body: { ...validOrder, AF: "" } })).json();
+  const path = `/api/orders/${created.id}`;
+  const availability = async () => (await (await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: requester })).json())[0].available;
+  assert.equal(await availability(), 5);
+  assert.equal((await request(`${path}/cancellations`, { method: "POST", token: supplier, body: { versao: 1, codigo: 1, tipo: "total" } })).status, 409);
+  assert.equal((await request(`${path}/status`, { method: "PATCH", token: buyer, body: { status: "em aberto", versao: 1, AF: "900" } })).status, 200);
+  for (const amount of [0, 3, 5, 0.0001]) {
+    assert.equal((await request(`${path}/cancellations`, { method: "POST", token: supplier,
+      body: { versao: 2, codigo: 1, tipo: "parcial", quantidade: amount } })).status, 400);
+  }
+  assert.equal((await request(`${path}/cancellations`, { method: "POST", token: requester,
+    body: { versao: 2, codigo: 1, tipo: "parcial", quantidade: 1 } })).status, 403);
+  const submitted = await (await request(`${path}/cancellations`, { method: "POST", token: supplier,
+    body: { versao: 2, codigo: 1, tipo: "parcial", quantidade: 1 } })).json();
+  const cancellation = submitted.cancelamentos[0];
+  assert.equal(cancellation.status, "pendente");
+  assert.equal(await availability(), 5);
+  assert.equal((await request(`${path}/cancellations`, { method: "POST", token: supplier,
+    body: { versao: 3, codigo: 1, tipo: "total" } })).status, 409);
+  assert.equal((await request(`${path}/cancellations/${cancellation.id}`, { method: "PATCH", token: supplier,
+    body: { versao: 3, decision: "aprovado", releaseBalance: true } })).status, 403);
+  assert.equal((await request(`${path}/cancellations/${cancellation.id}`, { method: "PATCH", token: buyer,
+    body: { versao: 3, decision: "aprovado" } })).status, 400);
+  const approved = await (await request(`${path}/cancellations/${cancellation.id}`, { method: "PATCH", token: buyer,
+    body: { versao: 3, decision: "aprovado", releaseBalance: true } })).json();
+  assert.deepEqual([approved.itens[0].quantidade_cancelada, approved.itens[0].quantidade_devolvida, approved.total, approved.valor_aberto], [1, 1, 12, 6]);
+  assert.equal(await availability(), 6);
+  assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier,
+    body: { versao: 4, itens: [{ codigo: 1, quantidade_entregue: 5 }] } })).status, 400);
+  assert.equal((await request(path, { method: "PUT", token: buyer, body: { ...validOrder, AF: "900", versao: 4,
+    itens: [{ ...validOrder.itens[0], quantidade: 4 }] } })).status, 409);
+  const edited = await (await request(path, { method: "PUT", token: buyer, body: { ...validOrder, AF: "900", versao: 4 } })).json();
+  assert.equal(edited.itens[0].quantidade_cancelada, 1);
+  assert.equal(edited.total, 12);
+  const totalRequest = await (await request(`${path}/cancellations`, { method: "POST", token: supplier,
+    body: { versao: 5, codigo: 1, tipo: "total" } })).json();
+  assert.equal(totalRequest.cancelamentos[1].quantidade, 2);
+  const rejected = await (await request(`${path}/cancellations/${totalRequest.cancelamentos[1].id}`, { method: "PATCH", token: buyer,
+    body: { versao: 6, decision: "recusado" } })).json();
+  assert.equal(rejected.itens[0].quantidade_cancelada, 1);
+  assert.equal(await availability(), 6);
+  const retry = await (await request(`${path}/cancellations`, { method: "POST", token: supplier,
+    body: { versao: 7, codigo: 1, tipo: "total" } })).json();
+  const final = await (await request(`${path}/cancellations/${retry.cancelamentos[2].id}`, { method: "PATCH", token: buyer,
+    body: { versao: 8, decision: "aprovado", releaseBalance: false } })).json();
+  assert.deepEqual([final.itens[0].quantidade_cancelada, final.itens[0].quantidade_devolvida, final.total, final.valor_aberto], [3, 1, 6, 0]);
+  assert.equal(await availability(), 6);
+  assert.equal((await request(`${path}/cancellations/${retry.cancelamentos[2].id}`, { method: "PATCH", token: buyer,
+    body: { versao: 9, decision: "aprovado", releaseBalance: true } })).status, 409);
+});
+
+test("ofício de cancelamento PDF pode ser anexado após decisão e respeita acesso", async (t) => {
+  const { request, token, records } = await setup(t);
+  const supplier = token("3"), buyer = token("2"), requester = token("1");
+  const created = await (await request("/api/orders", { method: "POST", token: requester, body: { ...validOrder, AF: "" } })).json();
+  const path = `/api/orders/${created.id}`;
+  await request(`${path}/status`, { method: "PATCH", token: buyer, body: { status: "em aberto", versao: 1, AF: "990" } });
+  const submitted = await (await request(`${path}/cancellations`, { method: "POST", token: supplier,
+    body: { versao: 2, codigo: 1, tipo: "total" } })).json();
+  const id = submitted.cancelamentos[0].id;
+  await request(`${path}/cancellations/${id}`, { method: "PATCH", token: buyer, body: { versao: 3, decision: "recusado" } });
+  const bad = new FormData();
+  bad.append("file", new Blob(["não é pdf"]), "oficio.pdf");
+  assert.equal((await request(`${path}/cancellations/${id}/attachments`, { method: "POST", token: supplier, body: bad })).status, 400);
+  const form = new FormData();
+  form.append("file", new Blob(["%PDF-1.4\nconteúdo"]), "oficio.pdf");
+  assert.equal((await request(`${path}/cancellations/${id}/attachments`, { method: "POST", token: buyer, body: form })).status, 403);
+  const response = await request(`${path}/cancellations/${id}/attachments`, { method: "POST", token: supplier, body: form });
+  assert.equal(response.status, 201);
+  const attachment = await response.json();
+  records.suppliers.push({ id: "outro", code: "b".repeat(16) });
+  records.users.push({ username: "outro", role: "fornecedor", supplierCode: "b".repeat(16) });
+  records.sessions.push({ username: "outro", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
+  const list = await (await request(`${path}/cancellation-attachments`, { token: buyer })).json();
+  assert.equal(list[0].cancellationId, id);
+  assert.match(await (await request(`${path}/cancellation-attachments/${attachment.id}`, { token: requester })).text(), /^%PDF-/);
+  assert.equal((await request(`/api/orders/PED-000002/cancellation-attachments/${attachment.id}`, { token: supplier })).status, 404);
+  assert.equal((await request(`${path}/cancellation-attachments/${attachment.id}`, { token: token("4") })).status, 404);
+  assert.equal((await request(`${path}/cancellation-attachments`)).status, 401);
+});
+
+test("aprovação não cancela itens entregues enquanto a solicitação aguardava", async (t) => {
+  const { request, token } = await setup(t);
+  const requester = token("1"), buyer = token("2"), supplier = token("3");
+  const created = await (await request("/api/orders", { method: "POST", token: requester, body: { ...validOrder, AF: "" } })).json();
+  const path = `/api/orders/${created.id}`;
+  await request(`${path}/status`, { method: "PATCH", token: buyer, body: { status: "em aberto", versao: 1, AF: "991" } });
+  const submitted = await (await request(`${path}/cancellations`, { method: "POST", token: supplier,
+    body: { versao: 2, codigo: 1, tipo: "total" } })).json();
+  const id = submitted.cancelamentos[0].id;
+  assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier,
+    body: { versao: 3, itens: [{ codigo: 1, quantidade_entregue: 4 }] } })).status, 200);
+  const approval = await request(`${path}/cancellations/${id}`, { method: "PATCH", token: buyer,
+    body: { versao: 4, decision: "aprovado", releaseBalance: true } });
+  assert.equal(approval.status, 409);
+  assert.match((await approval.json()).error, /quantidade disponível mudou/i);
+});
+
 test("mensagens e anexos exigem acesso ao pedido", async (t) => {
   const { request, token } = await setup(t);
   const supplier = token("3"), requester = token("1");
@@ -267,6 +949,7 @@ test("mensagens e anexos exigem acesso ao pedido", async (t) => {
   const downloaded = await request(`/api/orders/PED-000001/invoices/${invoice.id}`, { token: requester });
   assert.equal(await downloaded.text(), "teste");
   assert.equal((await request(`/api/orders/PED-000002/invoices/${invoice.id}`, { token: supplier })).status, 404);
+  assert.equal((await (await request("/api/orders", { token: supplier })).json())[0].comentarios.at(-1).categoria, "fornecedor");
 });
 
 test("comentários identificam autor e eventos refletem alterações reais", async (t) => {
@@ -288,6 +971,7 @@ test("comentários identificam autor e eventos refletem alterações reais", asy
   const deadline = await (await request(`/api/orders/${created.id}/deadline`, { method: "PATCH", token: supplier,
     body: { data_entrega: "2027-01-04", versao: 4 } })).json();
   assert.match(deadline.comentarios[4].texto, /03\/01\/2027.*04\/01\/2027.*Loja Exemplo/);
+  assert.equal(deadline.comentarios[4].categoria, "fornecedor");
   const concluded = await (await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "concluido", versao: 5 } })).json();
   assert.match(concluded.comentarios[5].texto, /concluído.*bia/);
@@ -314,9 +998,105 @@ test("login usa senhas verificadas e sessão autenticada", async (t) => {
   assert.equal((await request("/api/orders", { token: result.token })).status, 401);
 });
 
+test("SMTP gera link com token no fragmento e exige transporte seguro", async (t) => {
+  const original = nodemailer.createTransport;
+  t.after(() => { nodemailer.createTransport = original; });
+  let settings, message;
+  nodemailer.createTransport = (options) => {
+    settings = options;
+    return { sendMail: async (value) => { message = value; } };
+  };
+  const env = { SMTP_HOST: "smtp.example.test", SMTP_PORT: "587", SMTP_USER: "conta", SMTP_PASSWORD: "segredo",
+    SMTP_FROM: "noreply@example.test", PUBLIC_SITE_URL: "https://example.test/projeto" };
+  const mailer = createResetMailer(env);
+  await mailer.send("ana@example.test", "a".repeat(64));
+  assert.equal(settings.requireTLS, true);
+  assert.match(message.text, /https:\/\/example\.test\/projeto\/pages\/redefinir-senha\.html#token=a{64}/);
+  assert.throws(() => createResetMailer({ ...env, PUBLIC_SITE_URL: "http://example.test/projeto" }), /HTTPS/);
+});
+
+test("cadastro exige e-mail exclusivo e normalizado", async (t) => {
+  const { request, records } = await setup(t);
+  const registration = { username: "nova", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador", departmentIds: [departmentA] };
+  assert.equal((await request("/api/register", { method: "POST", body: registration })).status, 400);
+  assert.equal((await request("/api/register", { method: "POST", body: { ...registration, email: "inválido" } })).status, 400);
+  assert.equal((await request("/api/register", { method: "POST", body: { ...registration, email: "a,b@example.test" } })).status, 400);
+  assert.equal((await request("/api/register", { method: "POST", body: { ...registration, email: " Nova@Example.Test " } })).status, 201);
+  assert.equal(records.users.find((user) => user.username === "nova").email, "nova@example.test");
+  assert.equal((await request("/api/register", { method: "POST", body: { ...registration, username: "outra", email: "NOVA@example.test" } })).status, 409);
+});
+
+test("redefinição envia link de uso único, expira e revoga sessões", async (t) => {
+  const sent = [];
+  const { request, records, token } = await setup(t, { passwordResetMailer: { send: async (email, value) => sent.push({ email, token: value }) } });
+  Object.assign(records.users[0], { email: "ana@example.test", emailKey: "ana@example.test", passwordHash: await hashPassword("senha anterior segura") });
+  const ask = (email) => request("/api/password-reset/request", { method: "POST", body: { email } });
+  const confirm = (value) => request("/api/password-reset/confirm", { method: "POST", body: { token: value, password: "nova senha segura" } });
+  const unknown = await ask("naoexiste@example.test");
+  const known = await ask(" ANA@example.test ");
+  assert.deepEqual(await unknown.json(), await known.json());
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].email, "ana@example.test");
+  assert.notEqual(records.users[0].passwordResetHash, sent[0].token);
+  await ask("ana@example.test");
+  assert.equal(sent.length, 1);
+  assert.equal((await confirm(sent[0].token)).status, 200);
+  assert.equal((await request("/api/me", { token: token("1") })).status, 401);
+  assert.equal((await confirm(sent[0].token)).status, 400);
+  assert.equal((await request("/api/login", { method: "POST", body: { username: "ana", password: "senha anterior segura" } })).status, 401);
+  assert.equal((await request("/api/login", { method: "POST", body: { username: "ana", password: "nova senha segura" } })).status, 200);
+  await ask("ana@example.test");
+  records.users[0].passwordResetExpiresAt = new Date(Date.now() - 1);
+  assert.equal((await confirm(sent[1].token)).status, 400);
+});
+
+test("gestão de e-mail protege administradores e invalida links anteriores", async (t) => {
+  const sent = [];
+  const { request, records, token } = await setup(t, { passwordResetMailer: { send: async (email, value) => sent.push(value) } });
+  records.users.push({ username: "admin", role: "administrador", emailKey: "admin@example.test", email: "admin@example.test" });
+  records.sessions.push({ username: "admin", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
+  const update = (username, email, auth) => request(`/api/users/${username}/email`, { method: "PATCH", token: auth, body: { email } });
+  assert.equal((await request("/api/users", { token: token("1") })).status, 403);
+  assert.equal((await request("/api/users", { token: token("2") })).status, 200);
+  assert.equal((await update("admin", "novo@example.test", token("2"))).status, 403);
+  assert.equal((await update("ana", " ANA@example.test ", token("2"))).status, 200);
+  assert.equal((await update("bia", "ana@example.test", token("2"))).status, 409);
+  await request("/api/password-reset/request", { method: "POST", body: { email: "ana@example.test" } });
+  assert.equal((await update("ana", "outro@example.test", token("2"))).status, 200);
+  assert.equal((await request("/api/password-reset/confirm", { method: "POST", body: { token: sent[0], password: "nova senha segura" } })).status, 400);
+  assert.equal((await update("admin", "admin2@example.test", token("4"))).status, 200);
+});
+
+test("falha SMTP invalida o token e contas inativas não recebem link", async (t) => {
+  let sends = 0;
+  const { request, records } = await setup(t, { passwordResetMailer: { send: async () => { sends++; throw Object.assign(new Error("falha"), { code: "SMTP_TEST" }); } } });
+  Object.assign(records.users[0], { emailKey: "ana@example.test", accountStatus: "pending" });
+  const ask = () => request("/api/password-reset/request", { method: "POST", body: { email: "ana@example.test" } });
+  assert.equal((await ask()).status, 200);
+  assert.equal(sends, 0);
+  records.users[0].accountStatus = "approved";
+  assert.equal((await ask()).status, 503);
+  assert.equal(records.users[0].passwordResetHash, undefined);
+  assert.equal(records.users[0].passwordResetSentAt, undefined);
+});
+
+test("consulta de pedidos inclui somente os locais dos pedidos autorizados", async (t) => {
+  const { request, records, token } = await setup(t);
+  records.deliveryLocations.push({ id: "local1", name: "Almoxarifado", description: "Rua A, 10" },
+    { id: "local2", name: "Outro", description: "Rua B, 20" });
+  records.orders[0].deliveryLocationId = "local1";
+  records.orders[1].deliveryLocationId = "local2";
+  const publicOrders = await (await request(`/api/orders?code=${"a".repeat(16)}`)).json();
+  assert.equal(publicOrders.length, 1);
+  assert.deepEqual(publicOrders[0].deliveryLocation, { name: "Almoxarifado", description: "Rua A, 10" });
+  delete records.orders[0].deliveryLocationId;
+  const authenticated = await (await request("/api/orders", { token: token("3") })).json();
+  assert.equal(authenticated[0].deliveryLocation, null);
+});
+
 test("cadastros aguardam decisão de comprador e não permitem criar compradores", async (t) => {
   const { request, records, token } = await setup(t);
-  const registration = { username: "Novo", displayName: "Nova Empresa", password: "senha longa segura", role: "fornecedor", supplierCode: "a".repeat(16) };
+  const registration = { username: "Novo", email: "novo@example.test", displayName: "Nova Empresa", password: "senha longa segura", role: "fornecedor", supplierCode: "a".repeat(16) };
   assert.equal((await request("/api/register", { method: "POST", body: { ...registration, role: "comprador" } })).status, 400);
   assert.equal((await request("/api/register", { method: "POST", body: { ...registration, supplierCode: "erro" } })).status, 400);
   assert.equal((await request("/api/register", { method: "POST", body: registration })).status, 201);
@@ -347,7 +1127,7 @@ test("cadastros aguardam decisão de comprador e não permitem criar compradores
 
 test("cadastro recusado não pode entrar e contas antigas continuam acessíveis", async (t) => {
   const { request, records, token } = await setup(t);
-  const registration = { username: "solicitante", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador", departmentIds: [departmentA] };
+  const registration = { username: "solicitante", email: "solicitante@example.test", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador", departmentIds: [departmentA] };
   assert.equal((await request("/api/register", { method: "POST", body: registration })).status, 201);
   assert.equal((await request("/api/registrations/solicitante", { method: "PATCH", token: token("2"), body: { decision: "rejected" } })).status, 200);
   assert.equal((await request("/api/login", { method: "POST", body: { username: registration.username, password: registration.password } })).status, 403);
@@ -367,7 +1147,7 @@ test("departamentos são gerenciados por compradores e vinculados na aprovação
   const department = await created.json();
   assert.equal((await request("/api/departments", { method: "POST", token: buyer, body: { name: " FINANCEIRO " } })).status, 409);
   assert.equal((await request(`/api/departments/${department.id}`, { method: "PATCH", token: buyer, body: { name: "Finanças" } })).status, 200);
-  const registration = { username: "nova", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador" };
+  const registration = { username: "nova", email: "nova@example.test", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador" };
   assert.equal((await request("/api/register", { method: "POST", body: registration })).status, 400);
   assert.equal((await request("/api/register", { method: "POST", body: { ...registration, departmentIds: [departmentA, departmentA] } })).status, 400);
   assert.equal((await request("/api/register", { method: "POST", body: { ...registration, departmentIds: [departmentA, departmentB] } })).status, 201);

@@ -12,6 +12,27 @@ function documentCode(type, number, date) {
   return `${type}${number.replace(/^0+(?=\d)/, "")}.${date.slice(0, 4)}`;
 }
 
+function recalculateOrder(items) {
+  const round = (value) => Number(value.toFixed(2));
+  const updated = items.map((item) => {
+    const canceled = item.quantidade_cancelada === undefined ? 0 : item.quantidade_cancelada;
+    const returned = item.quantidade_devolvida === undefined ? 0 : item.quantidade_devolvida;
+    if (![item.quantidade, item.quantidade_entregue, item.valor_unitario, canceled, returned].every((value) =>
+      typeof value === "number" && Number.isFinite(value)) || item.quantidade <= 0 ||
+      item.quantidade_entregue < 0 || canceled < 0 || returned < 0 || returned > canceled ||
+      item.quantidade_entregue + canceled > item.quantidade + 1e-9 || item.valor_unitario < 0) {
+      throw new Error("Os itens do pedido precisam ser regularizados.");
+    }
+    const valor_total = round((item.quantidade - canceled) * item.valor_unitario);
+    const valor_entregue = round(item.quantidade_entregue * item.valor_unitario);
+    return { ...item, valor_total, valor_entregue, valor_aberto: round(valor_total - valor_entregue) };
+  });
+  const total = round(updated.reduce((sum, item) => sum + item.valor_total, 0));
+  const valor_entregue = round(updated.reduce((sum, item) => sum + item.valor_entregue, 0));
+  if (!Number.isSafeInteger(Math.round(total * 100))) throw new Error("O valor total do pedido é muito alto.");
+  return { itens: updated, total, valor_entregue, valor_aberto: round(total - valor_entregue) };
+}
+
 function validateOrder(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Pedido inválido.");
   const text = (value, max, required = true) => {
@@ -76,4 +97,4 @@ function validateOrder(input) {
   };
 }
 
-module.exports = { validateOrder, documentCode };
+module.exports = { validateOrder, documentCode, recalculateOrder };

@@ -5,6 +5,7 @@ const { Writable } = require("node:stream");
 const { connectDatabase } = require("./db");
 const { hashPassword } = require("./auth");
 const { transaction, validateDepartmentIds, reserveDepartments } = require("./departments");
+const { normalizeEmail } = require("./password-reset");
 
 async function main() {
   const username = (process.argv[2] || "").trim().toLowerCase();
@@ -17,19 +18,25 @@ async function main() {
   }
   const departmentIds = role === "solicitador" ? validateDepartmentIds(extra ? extra.split(",") : []) : [];
   if (!process.stdin.isTTY) throw new Error("Execute este comando em um terminal interativo.");
-  const output = new Writable({ write(chunk, encoding, callback) { callback(); } });
+  let muted = false;
+  const output = new Writable({ write(chunk, encoding, callback) { if (!muted) process.stdout.write(chunk); callback(); } });
   const prompt = readline.createInterface({ input: process.stdin, output, terminal: true });
-  process.stdout.write("Senha (mínimo 12 caracteres): ");
-  const password = await new Promise((resolve) => prompt.question("", resolve));
-  process.stdout.write("\nConfirme a senha: ");
-  const confirmation = await new Promise((resolve) => prompt.question("", resolve));
-  prompt.close();
+  let email, password, confirmation;
+  try {
+    process.stdout.write("E-mail da conta: ");
+    email = normalizeEmail(await new Promise((resolve) => prompt.question("", resolve)));
+    muted = true;
+    process.stdout.write("Senha (mínimo 12 caracteres): ");
+    password = await new Promise((resolve) => prompt.question("", resolve));
+    process.stdout.write("\nConfirme a senha: ");
+    confirmation = await new Promise((resolve) => prompt.question("", resolve));
+  } finally { prompt.close(); }
   process.stdout.write("\n");
   if (password.length < 12 || password.length > 128) throw new Error("A senha deve ter entre 12 e 128 caracteres.");
   if (password !== confirmation) throw new Error("As senhas não coincidem.");
   const { client, db } = await connectDatabase();
   try {
-    const user = { username, role, supplierCode: role === "fornecedor" ? extra : "", departmentIds, passwordHash: await hashPassword(password) };
+    const user = { username, role, email, emailKey: email, supplierCode: role === "fornecedor" ? extra : "", departmentIds, passwordHash: await hashPassword(password) };
     if (role === "solicitador") {
       await transaction(db, async (session) => {
         await reserveDepartments(db, departmentIds, session);
@@ -44,4 +51,4 @@ async function main() {
   }
 }
 
-main().catch((error) => { console.error("Não foi possível criar a conta:", error.code === 11000 ? "Usuário já existe." : error.message); process.exitCode = 1; });
+main().catch((error) => { console.error("Não foi possível criar a conta:", error.code === 11000 ? "Usuário ou e-mail já existe." : error.message); process.exitCode = 1; });
