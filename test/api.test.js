@@ -1017,7 +1017,7 @@ test("SMTP gera link com token no fragmento e exige transporte seguro", async (t
 
 test("cadastro exige e-mail exclusivo e normalizado", async (t) => {
   const { request, records } = await setup(t);
-  const registration = { username: "nova", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador", departmentIds: [departmentA] };
+  const registration = { username: "nova", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador" };
   assert.equal((await request("/api/register", { method: "POST", body: registration })).status, 400);
   assert.equal((await request("/api/register", { method: "POST", body: { ...registration, email: "inválido" } })).status, 400);
   assert.equal((await request("/api/register", { method: "POST", body: { ...registration, email: "a,b@example.test" } })).status, 400);
@@ -1065,6 +1065,28 @@ test("gestão de e-mail protege administradores e invalida links anteriores", as
   assert.equal((await update("ana", "outro@example.test", token("2"))).status, 200);
   assert.equal((await request("/api/password-reset/confirm", { method: "POST", body: { token: sent[0], password: "nova senha segura" } })).status, 400);
   assert.equal((await update("admin", "admin2@example.test", token("4"))).status, 200);
+});
+
+test("alteração de tipo de usuário é restrita e gerenciada por compradores", async (t) => {
+  const { request, records, token } = await setup(t);
+  const buyer = token("2");
+  const changeRole = (username, role, auth, departmentIds) => request(`/api/users/${encodeURIComponent(username)}/role`, { method: "PATCH", token: auth, body: { role, departmentIds } });
+  // Solicitador não pode mudar papéis
+  assert.equal((await changeRole("ana", "comprador", token("1"))).status, 403);
+  // Comprador pode mudar solicitador para comprador
+  assert.equal((await changeRole("ana", "comprador", buyer)).status, 200);
+  assert.equal(records.users.find((u) => u.username === "ana").role, "comprador");
+  // Comprador pode mudar comprador para solicitador (com depts)
+  assert.equal((await changeRole("bia", "solicitador", buyer, [departmentC])).status, 200);
+  assert.equal(records.users.find((u) => u.username === "bia").role, "solicitador");
+  // Ana (agora comprador) pode mudar bia de volta
+  assert.equal((await changeRole("bia", "comprador", token("1"))).status, 200);
+  assert.equal(records.users.find((u) => u.username === "bia").role, "comprador");
+  // Não pode mudar fornecedor
+  assert.equal((await changeRole("loja", "comprador", buyer)).status, 400);
+  // Administrador não pode ser modificado por comprador
+  records.users.push({ username: "admin", role: "administrador", emailKey: "admin@example.test", email: "admin@example.test" });
+  assert.equal((await changeRole("admin", "comprador", buyer)).status, 403);
 });
 
 test("falha SMTP invalida o token e contas inativas não recebem link", async (t) => {
@@ -1127,7 +1149,7 @@ test("cadastros aguardam decisão de comprador e não permitem criar compradores
 
 test("cadastro recusado não pode entrar e contas antigas continuam acessíveis", async (t) => {
   const { request, records, token } = await setup(t);
-  const registration = { username: "solicitante", email: "solicitante@example.test", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador", departmentIds: [departmentA] };
+  const registration = { username: "solicitante", email: "solicitante@example.test", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador" };
   assert.equal((await request("/api/register", { method: "POST", body: registration })).status, 201);
   assert.equal((await request("/api/registrations/solicitante", { method: "PATCH", token: token("2"), body: { decision: "rejected" } })).status, 200);
   assert.equal((await request("/api/login", { method: "POST", body: { username: registration.username, password: registration.password } })).status, 403);
@@ -1148,16 +1170,14 @@ test("departamentos são gerenciados por compradores e vinculados na aprovação
   assert.equal((await request("/api/departments", { method: "POST", token: buyer, body: { name: " FINANCEIRO " } })).status, 409);
   assert.equal((await request(`/api/departments/${department.id}`, { method: "PATCH", token: buyer, body: { name: "Finanças" } })).status, 200);
   const registration = { username: "nova", email: "nova@example.test", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador" };
-  assert.equal((await request("/api/register", { method: "POST", body: registration })).status, 400);
-  assert.equal((await request("/api/register", { method: "POST", body: { ...registration, departmentIds: [departmentA, departmentA] } })).status, 400);
-  assert.equal((await request("/api/register", { method: "POST", body: { ...registration, departmentIds: [departmentA, departmentB] } })).status, 201);
+  assert.equal((await request("/api/register", { method: "POST", body: registration })).status, 201);
+  assert.equal((await request("/api/register", { method: "POST", body: { ...registration, departmentIds: [] } })).status, 409);
   const pending = await (await request("/api/registrations", { token: buyer })).json();
-  assert.deepEqual(pending[0].departmentIds, [departmentA, departmentB]);
-  assert.equal((await request(`/api/departments/${departmentA}`, { method: "DELETE", token: buyer })).status, 409);
+  assert.deepEqual(pending[0].departmentIds, []);
+  assert.equal((await request(`/api/departments/${departmentA}`, { method: "DELETE", token: buyer })).status, 204);
   assert.equal((await request("/api/registrations/nova", { method: "PATCH", token: buyer, body: { decision: "approved", departmentIds: [] } })).status, 400);
   assert.equal((await request("/api/registrations/nova", { method: "PATCH", token: buyer, body: { decision: "approved", departmentIds: [departmentB, department.id] } })).status, 200);
   assert.deepEqual(records.users.find((item) => item.username === "nova").departmentIds, [departmentB, department.id]);
   assert.equal((await request(`/api/departments/${department.id}`, { method: "DELETE", token: buyer })).status, 409);
-  assert.equal((await request(`/api/departments/${departmentA}`, { method: "DELETE", token: buyer })).status, 204);
-  assert.equal((await request("/api/register", { method: "POST", body: { ...registration, username: "outra", departmentIds: [departmentA] } })).status, 400);
+  assert.equal((await request(`/api/departments/${departmentB}`, { method: "DELETE", token: buyer })).status, 409);
 });

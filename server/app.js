@@ -62,27 +62,22 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     if (role === "fornecedor" && departmentIds !== undefined && (!Array.isArray(departmentIds) || departmentIds.length)) {
       return res.status(400).json({ error: "Departamentos são permitidos apenas para solicitadores." });
     }
+    if (role === "solicitador" && departmentIds !== undefined && (!Array.isArray(departmentIds) || departmentIds.length)) {
+      return res.status(400).json({ error: "Departamentos serão atribuídos pelo comprador/moderador." });
+    }
     if (role !== "fornecedor" && supplierContact !== undefined) {
       return res.status(400).json({ error: "Dados de fornecedor são permitidos apenas para representantes." });
     }
     const contact = supplierContact === undefined ? undefined : supplierContactFields(supplierContact);
     if (contact && Object.hasOwn(contact, "observation")) return res.status(400).json({ error: "Observação não é permitida no cadastro de representante." });
-    const selected = role === "solicitador" ? validateDepartmentIds(departmentIds) : [];
     const record = {
       username: username.trim().toLowerCase(), displayName: displayName.trim(), role, email, emailKey: email,
       supplierCode: role === "fornecedor" ? supplierCode.toLowerCase() : "",
-      departmentIds: selected, passwordHash: await hashPassword(password), accountStatus: "pending", createdAt: new Date()
+      departmentIds: role === "solicitador" ? [] : [], passwordHash: await hashPassword(password), accountStatus: "pending", createdAt: new Date()
     };
     if (contact) record.supplierContact = contact;
     try {
-      if (role === "solicitador") {
-        await transaction(db, async (session) => {
-          await reserveDepartments(db, selected, session);
-          await users.insertOne(record, { session });
-        });
-      } else {
-        await users.insertOne(record);
-      }
+      await users.insertOne(record);
     } catch (error) {
       if (error.code === 11000) return res.status(409).json({ error: "Nome de usuário ou e-mail indisponível." });
       throw error;
@@ -243,6 +238,40 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     }
     if (!updated) throw fail(409, "Usuário alterado. Atualize e tente novamente.");
     res.json({ username: updated.username, email: updated.email });
+  }));
+  app.patch("/api/users/:username/role", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const { role, departmentIds } = req.body || {};
+    const existing = await users.findOne({ username: req.params.username });
+    if (!existing) throw fail(404, "Usuário não encontrado.");
+    if (existing.role === "administrador" && req.session.role !== "administrador") {
+      throw fail(403, "Somente administradores podem alterar o perfil de um administrador.");
+    }
+    if (existing.role === "fornecedor") {
+      throw fail(400, "Não é possível alterar o perfil de um fornecedor.");
+    }
+    if (!["solicitador", "comprador"].includes(role)) {
+      return res.status(400).json({ error: "Perfil inválido. Apenas 'solicitador' ou 'comprador' são permitidos." });
+    }
+    const updated = await transaction(db, async (session) => {
+      const fields = { role, roleChangedBy: req.session.username, roleChangedAt: new Date() };
+      if (role === "solicitador") {
+        const selected = validateDepartmentIds(departmentIds === undefined ? existing.departmentIds : departmentIds);
+        fields.departmentIds = selected;
+        if (selected.length > 0) {
+          await reserveDepartments(db, selected, session);
+        }
+      } else if (role === "comprador") {
+        fields.departmentIds = [];
+      }
+      const result = await users.findOneAndUpdate(
+        { username: existing.username },
+        { $set: fields },
+        { returnDocument: "after", projection: { _id: 0, passwordHash: 0 }, session }
+      );
+      if (!result) throw fail(409, "Usuário alterado. Atualize e tente novamente.");
+      return result;
+    });
+    res.json({ username: updated.username, role: updated.role, departmentIds: updated.departmentIds || [] });
   }));
   app.patch("/api/registrations/:username", authenticate, allow("comprador"), wrap(async (req, res) => {
     const { decision, departmentIds } = req.body || {};
