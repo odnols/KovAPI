@@ -40,7 +40,7 @@ function fakeDatabase() {
     units: [{ id: "unit", name: "un" }],
     suppliers: [{ id: "supplier", name: "Loja", code: "a".repeat(16), cnpj: "12345678000199", address: "Rua A", phone: "123", email: "loja@example.test" }],
     catalogItems: [{ id: "item", name: "Item", unitId: "unit", unit: "un" }],
-    tenders: [{ id: "tender", name: "Pregão", expiresOn: "2099-12-31", revision: 0,
+    tenders: [{ id: "tender", name: "Pregão", expiresOn: "2099-12-31", limitsByDepartment: true, revision: 0,
       items: [{ id: "item", itemId: "item", description: "Item", unit: "un", total: 1000000000,
         lot: 1, number: 1, winnerMode: "item", supplierId: "supplier", supplierName: "Loja", supplierCode: "a".repeat(16), price: 3,
         allocations: [{ departmentId: departmentC, limit: 1000000000 }] }] }]
@@ -450,7 +450,7 @@ test("importa fornecedores e itens de planilhas sem sobrescrever cadastros exist
   assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("itens") })).status, 400);
 });
 
-test("importação reutiliza cadastros e mantém pregão indisponível até distribuir todos os limites", async (t) => {
+test("importação reutiliza cadastros e disponibiliza o pregão para uso geral", async (t) => {
   const { request, token, records } = await setup(t);
   const doc = "12345678000190";
   const code = crypto.createHash("sha256").update(`CNPJ:${doc}`).digest("hex").slice(0, 16);
@@ -468,22 +468,22 @@ test("importação reutiliza cadastros e mantém pregão indisponível até dist
   assert.equal(records.suppliers.find((supplier) => supplier.id === "existing").name, "Fornecedor cadastrado");
   assert.equal(records.suppliers.find((supplier) => supplier.cnpj === second.supplierCnpj).address, "");
   const tender = records.tenders.find((entry) => entry.id === summary.tenderId);
-  assert.equal(tender.incompleta, true);
+  assert.equal(tender.incompleta, false);
+  assert.equal(tender.limitsByDepartment, false);
   assert.equal(tender.items[0].itemId, "item");
-  assert.equal((await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: token("2") })).status, 409);
+  assert.equal((await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: token("2") })).status, 200);
   assert.equal((await request("/api/orders", { method: "POST", token: token("1"), body: {
     ...validOrder, tenderId: tender.id, fornecedor: "Fornecedor cadastrado", codigo_fornecedor: code, AF: "",
     itens: [{ tenderItemId: tender.items[0].id, descricao: "Item", quantidade: 1, quantidade_entregue: 0, valor_unitario: 3 }]
-  } })).status, 409);
-  assert.ok(!(await (await request("/api/tenders", { token: token("1") })).json()).some((entry) => entry.id === tender.id));
+  } })).status, 201);
+  assert.ok((await (await request("/api/tenders", { token: token("1") })).json()).some((entry) => entry.id === tender.id));
   assert.equal((await request("/api/imports", { method: "POST", token: token("2"), body: payload })).status, 409);
   assert.equal((await request("/api/imports", { method: "POST", token: token("2"),
     body: { ...payload, name: "Outro nome", number: "10/2026" } })).status, 409);
-  const edit = { name: tender.name, expiresOn: tender.expiresOn, items: tender.items.map((entry, index) => ({
+  const edit = { name: tender.name, expiresOn: tender.expiresOn, limitsByDepartment: true, items: tender.items.map((entry, index) => ({
     ...entry, total: entry.total / 1000, allocations: index === 0 ? [{ departmentId: departmentC, limit: 5 }] : []
   })) };
-  assert.equal((await request(`/api/tenders/${tender.id}`, { method: "PUT", token: token("2"), body: edit })).status, 200);
-  assert.equal((await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: token("2") })).status, 409);
+  assert.equal((await request(`/api/tenders/${tender.id}`, { method: "PUT", token: token("2"), body: edit })).status, 400);
   edit.items[1].allocations = [{ departmentId: departmentC, limit: 4 }];
   assert.equal((await request(`/api/tenders/${tender.id}`, { method: "PUT", token: token("2"), body: edit })).status, 200);
   assert.equal((await request(`/api/tenders/${tender.id}/availability?departmentId=${departmentC}`, { token: token("1") })).status, 200);
@@ -493,6 +493,72 @@ test("importação reutiliza cadastros e mantém pregão indisponível até dist
   assert.equal((await itemsOnly.json()).items, 0);
 });
 
+test("uso geral compartilha o saldo anterior e protege a troca para limites por departamento", async (t) => {
+  const { request, token, records } = await setup(t);
+  const buyer = token("2"), requester = token("1"), legacy = records.tenders[0];
+  delete legacy.limitsByDepartment;
+  legacy.incompleta = true;
+  legacy.items[0].total = 10000;
+  legacy.items[0].allocations[0].limit = 2000;
+  records.orders.push(
+    { id: "historico-c", tenderId: "tender", departmentId: departmentC,
+      itens: [{ tenderItemId: "item", quantidade: 4, quantidade_devolvida: 1 }] },
+    { id: "historico-b", tenderId: "tender", departmentId: departmentB,
+      itens: [{ tenderItemId: "item", quantidade: 2 }] }
+  );
+  const availability = async (departmentId, user) =>
+    (await (await request(`/api/tenders/tender/availability?departmentId=${departmentId}`, { token: user })).json())[0].available;
+  assert.equal(await availability(departmentC, requester), 5);
+  assert.equal(await availability(departmentB, buyer), 5);
+  assert.equal((await request(`/api/departments/${departmentB}`, { method: "DELETE", token: buyer })).status, 409);
+  assert.equal((await request(`/api/tenders/tender/availability?departmentId=${departmentB}`, { token: requester })).status, 403);
+  assert.equal((await (await request("/api/tenders/summary", { token: requester })).json()).tenders[0].canCreateOrders, true);
+  const tender = (await (await request("/api/tenders", { token: buyer })).json())[0];
+  assert.equal(tender.limitsByDepartment, false);
+  assert.equal(tender.incompleta, undefined);
+  const order = { ...validOrder, departmentId: departmentB, AF: "",
+    itens: [{ ...validOrder.itens[0], quantidade: 5, quantidade_entregue: 0 }] };
+  const created = await request("/api/orders", { method: "POST", token: buyer, body: order });
+  assert.equal(created.status, 201);
+  const saved = await created.json();
+  assert.equal(await availability(departmentC, requester), 0);
+  assert.equal((await request("/api/orders", { method: "POST", token: requester, body: {
+    ...order, departmentId: departmentC, itens: [{ ...order.itens[0], quantidade: 0.001 }]
+  } })).status, 409);
+  assert.equal((await request(`/api/orders/${saved.id}`, { method: "PUT", token: buyer, body: {
+    ...order, versao: 1, itens: [{ ...order.itens[0], quantidade: 3 }]
+  } })).status, 200);
+  assert.equal(await availability(departmentC, requester), 2);
+  const edit = { name: tender.name, expiresOn: tender.expiresOn, limitsByDepartment: true, items: [{
+    ...tender.items[0], brand: "Marca", allocations: [{ departmentId: departmentC, limit: 2 }, { departmentId: departmentB, limit: 8 }]
+  }] };
+  assert.equal((await request("/api/tenders/tender", { method: "PUT", token: buyer, body: edit })).status, 409);
+  edit.items[0].allocations = [{ departmentId: departmentC, limit: 3 }, { departmentId: departmentB, limit: 7 }];
+  assert.equal((await request("/api/tenders/tender", { method: "PUT", token: buyer, body: edit })).status, 200);
+  assert.equal(await availability(departmentC, requester), 0);
+  assert.equal(await availability(departmentB, buyer), 2);
+  edit.limitsByDepartment = false;
+  edit.items[0].total = 7;
+  edit.items[0].allocations = [];
+  assert.equal((await request("/api/tenders/tender", { method: "PUT", token: buyer, body: edit })).status, 409);
+  edit.items[0].total = 8;
+  const generalUpdate = await request("/api/tenders/tender", { method: "PUT", token: buyer, body: edit });
+  assert.equal(generalUpdate.status, 200);
+  assert.equal((await generalUpdate.json()).items[0].allocations.length, 2);
+});
+
+test("novo pregão usa saldo geral por padrão sem exigir alocações", async (t) => {
+  const { request, token } = await setup(t);
+  const response = await request("/api/tenders", { method: "POST", token: token("2"), body: {
+    name: "Geral", expiresOn: "2099-12-31", items: [{
+      itemId: "item", lot: 1, number: 1, winnerMode: "item", supplierId: "supplier", price: 3, brand: "Marca", total: 10
+    }]
+  } });
+  assert.equal(response.status, 201);
+  const tender = await response.json();
+  assert.equal(tender.limitsByDepartment, false);
+  assert.deepEqual(tender.items[0].allocations, []);
+});
 test("importação isolada cria apenas os fornecedores ou itens selecionados", async (t) => {
   const { request, token, records } = await setup(t);
   const record = { description: "Produto diferente", unit: "PACOTE",

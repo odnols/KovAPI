@@ -87,7 +87,7 @@ test("persistência real de pedido, prazo, mensagens e nota fiscal", { skip: !pr
     { username: "loja", role: "fornecedor", supplierCode: "a".repeat(16) },
     { username: "bia", role: "comprador" }
   ]);
-  await db.collection("tenders").insertOne({ id: tenderId, name: "Pregão", expiresOn: "2099-12-31", revision: 0, items: [
+  await db.collection("tenders").insertOne({ id: tenderId, name: "Pregão", expiresOn: "2099-12-31", limitsByDepartment: true, revision: 0, items: [
     { id: itemId, itemId, description: "Item", unit: "un", total: 1000000000, supplierId: "supplier", supplierCode: "a".repeat(16), supplierName: "Loja", price: 3,
       lot: 1, number: 1, winnerMode: "item", allocations: [{ departmentId, limit: 1000000000 }] }
   ] });
@@ -248,7 +248,7 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
     const unit = await (await request("/api/units", buyer, "POST", { name: "un", abbreviation: "un" })).json();
     assert.equal((await request("/api/catalog-items", buyer, "POST", { name: "Produto", unitId: "inválida" })).status, 400);
     const item = await (await request("/api/catalog-items", buyer, "POST", { name: "Produto", abbreviation: "Produto", unitId: unit.id })).json();
-    const tenderData = { name: "Pregão 01", expiresOn: "2099-12-31", items: [{
+    const tenderData = { name: "Pregão 01", expiresOn: "2099-12-31", limitsByDepartment: true, items: [{
       itemId: item.id, lot: 1, number: 1, winnerMode: "item", supplierId, price: 3, brand: "Marca A",
       total: 50, allocations: departments.map((departmentId, index) => ({ departmentId, limit: [25, 10, 15][index] }))
     }] };
@@ -298,6 +298,23 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
     assert.equal(availability[0].available, 6);
     assert.equal((await request("/api/orders", other, "POST", { ...order, departmentId: departments[1],
       itens: [{ ...order.itens[0], quantidade: 10 }] })).status, 201);
+    const generalResponse = await request("/api/tenders", buyer, "POST", {
+      name: "Saldo geral concorrente", expiresOn: "2099-12-31",
+      items: [{ ...tenderData.items[0], id: undefined, total: 20, allocations: [] }]
+    });
+    assert.equal(generalResponse.status, 201);
+    const general = await generalResponse.json();
+    const generalOrder = { ...order, tenderId: general.id,
+      itens: [{ ...order.itens[0], tenderItemId: general.items[0].id, quantidade: 12 }] };
+    const sharedRace = await Promise.all([
+      request("/api/orders", requester, "POST", generalOrder),
+      request("/api/orders", other, "POST", { ...generalOrder, departmentId: departments[1] })
+    ]);
+    assert.deepEqual(sharedRace.map((entry) => entry.status).sort(), [201, 409]);
+    for (const [department, user] of [[departments[0], requester], [departments[1], other]]) {
+      const balance = await (await request(`/api/tenders/${general.id}/availability?departmentId=${department}`, user)).json();
+      assert.equal(balance[0].available, 8);
+    }
   });
   const registration = { username: "nova", email: "nova@example.test", displayName: "Nova Empresa", password: "senha longa segura", role: "fornecedor", supplierCode: "a".repeat(16),
     supplierContact: { cep: "12345-678", number: "10", address: "Rua A", complement: "Sala 2", phone: "123", email: "empresa@example.test" } };

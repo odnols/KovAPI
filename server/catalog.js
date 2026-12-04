@@ -41,18 +41,23 @@ function catalog(db) {
 
   const usage = async (tenderId, session, excludedId) => {
     const records = await orders.find({ tenderId }, { session }).toArray();
-    const totals = new Map();
+    const byDepartment = new Map();
+    const byItem = new Map();
     for (const order of records) {
       if (order.id === excludedId) continue;
       for (const item of order.itens) {
-        const key = `${order.departmentId}:${item.tenderItemId || item.catalogItemId}`;
+        const itemId = item.tenderItemId || item.catalogItemId;
+        const key = `${order.departmentId}:${itemId}`;
         const returned = item.quantidade_devolvida === undefined ? 0 : quantity(item.quantidade_devolvida, true);
         const amount = quantity(item.quantidade) - returned;
         if (amount < 0) throw fail(409, "O saldo de um pedido precisa ser regularizado.");
-        if (amount) totals.set(key, (totals.get(key) || 0) + amount);
+        if (amount) {
+          byDepartment.set(key, (byDepartment.get(key) || 0) + amount);
+          byItem.set(itemId, (byItem.get(itemId) || 0) + amount);
+        }
       }
     }
-    return totals;
+    return { byDepartment, byItem };
   };
   const lock = async (id, session) => {
     if (typeof id !== "string") throw fail(400, "Selecione uma licitação.");
@@ -72,6 +77,10 @@ function catalog(db) {
     const departments = new Set();
     const entries = [];
     const existing = existingId ? await tenders.findOne({ id: existingId }, { session }) : null;
+    if (body?.limitsByDepartment !== undefined && typeof body.limitsByDepartment !== "boolean") {
+      throw fail(400, "Informe uma modalidade válida de limites por departamento.");
+    }
+    const limitsByDepartment = body?.limitsByDepartment === true;
     for (const entry of body.items) {
       if (!entry || typeof entry.itemId !== "string") throw fail(400, "Item inválido.");
       const id = entry.id || crypto.randomUUID();
@@ -108,19 +117,20 @@ function catalog(db) {
       const item = await items.findOne({ id: entry.itemId }, { session });
       if (!item) throw fail(400, "Um item selecionado não está cadastrado.");
       const total = quantity(entry.total);
-      if (!Array.isArray(entry.allocations) || (!entry.allocations.length && supplier && !existing?.incompleta) || entry.allocations.length > 50) {
+      const rawAllocations = entry.allocations === undefined && !limitsByDepartment ? [] : entry.allocations;
+      if (!Array.isArray(rawAllocations) || (limitsByDepartment && !rawAllocations.length && supplier && !existing?.incompleta) || rawAllocations.length > 50) {
         throw fail(400, "Informe os limites dos departamentos para cada item.");
       }
       const seen = new Set();
-      const allocations = entry.allocations.map((allocation) => {
+      const allocations = limitsByDepartment ? rawAllocations.map((allocation) => {
         if (!allocation || typeof allocation.departmentId !== "string" || seen.has(allocation.departmentId)) {
           throw fail(400, "Departamentos duplicados ou inválidos.");
         }
         seen.add(allocation.departmentId);
         departments.add(allocation.departmentId);
         return { departmentId: allocation.departmentId, limit: quantity(allocation.limit) };
-      });
-      if (allocations.reduce((sum, allocation) => sum + allocation.limit, 0) > total) {
+      }) : old?.allocations || [];
+      if (limitsByDepartment && allocations.reduce((sum, allocation) => sum + allocation.limit, 0) > total) {
         throw fail(400, "A soma dos limites dos departamentos não pode ultrapassar o total do item.");
       }
       entries.push({ id, itemId: item.id, description: item.name, unit: item.unit, total, allocations,
@@ -138,21 +148,30 @@ function catalog(db) {
         }
       }
       const used = await usage(existingId, session);
-      for (const [key, amount] of used) {
-        const match = entries.flatMap((entry) => entry.allocations.map((allocation) => ({
-          key: `${allocation.departmentId}:${entry.id}`, limit: allocation.limit
-        }))).find((entry) => entry.key === key);
-        if (!match || match.limit < amount) throw fail(409, "Não é possível reduzir ou remover um limite abaixo da quantidade já solicitada.");
+      for (const [id, amount] of used.byItem) {
+        const entry = entries.find((candidate) => candidate.id === id);
+        if (!entry || entry.total < amount) throw fail(409, "Não é possível reduzir ou remover um item abaixo da quantidade já solicitada.");
+      }
+      if (limitsByDepartment) {
+        for (const [key, amount] of used.byDepartment) {
+          const match = entries.flatMap((entry) => entry.allocations.map((allocation) => ({
+            key: `${allocation.departmentId}:${entry.id}`, limit: allocation.limit
+          }))).find((entry) => entry.key === key);
+          if (!match || match.limit < amount) throw fail(409, "Não é possível reduzir ou remover um limite abaixo da quantidade já solicitada.");
+        }
       }
     }
-    return { name: title, expiresOn, items: entries, ...(existing?.incompleta ? { incompleta: entries.some((entry) => entry.supplierId && !entry.allocations.length) } : {}) };
+    return { name: title, expiresOn, items: entries, limitsByDepartment,
+      incompleta: limitsByDepartment && entries.some((entry) => entry.supplierId && !entry.allocations.length) };
   };
-  const canCreateOrders = (tender) => isExpirationDate(tender.expiresOn) && tender.expiresOn > today() && !tender.incompleta;
+  const isIncomplete = (tender) => tender.limitsByDepartment === true && tender.incompleta;
+  const canCreateOrders = (tender) => isExpirationDate(tender.expiresOn) && tender.expiresOn > today() && !isIncomplete(tender);
   const publicTender = (tender) => ({
     id: tender.id, name: tender.name, ...(tender.number ? { number: tender.number } : {}),
     ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}),
+    limitsByDepartment: tender.limitsByDepartment === true,
     canCreateOrders: canCreateOrders(tender),
-    ...(tender.incompleta ? { incompleta: true } : {}),
+    ...(isIncomplete(tender) ? { incompleta: true } : {}),
     items: tender.items.map((entry) => ({
       ...entry, total: entry.total / 1000,
       allocations: entry.allocations.map((allocation) => ({ ...allocation, limit: allocation.limit / 1000 }))
@@ -172,7 +191,8 @@ function catalog(db) {
     if (!previous && (!isExpirationDate(tender.expiresOn) || tender.expiresOn <= today())) {
       throw fail(409, isExpirationDate(tender.expiresOn) ? "A licitação está expirada." : "A licitação não possui data de expiração válida.");
     }
-    if (tender.incompleta) throw fail(409, "Distribua os limites de todos os itens antes de usar este pregão.");
+    if (isIncomplete(tender)) throw fail(409, "Distribua os limites de todos os itens antes de usar este pregão.");
+    await reserveDepartments(db, [departmentId], session);
     const department = await db.collection("departments").findOne({ id: departmentId }, { session });
     if (!department) throw fail(400, "Departamento não encontrado.");
     const used = await usage(tenderId, session, previous?.id);
@@ -183,7 +203,7 @@ function catalog(db) {
       seen.add(itemId);
       const entry = tender.items.find((candidate) => (candidate.id || candidate.itemId) === itemId);
       const allocation = entry?.allocations.find((candidate) => candidate.departmentId === departmentId);
-      if (!allocation) throw fail(400, "O item não possui limite para este departamento na licitação.");
+      if (!entry || (tender.limitsByDepartment === true && !allocation)) throw fail(400, "O item não possui limite para este departamento na licitação.");
       if (!entry.supplierId || typeof entry.price !== "number") throw fail(400, "Regularize o vencedor e o preço da licitação antes de usar este item.");
       if (fields.codigo_fornecedor !== entry.supplierCode) throw fail(400, "O fornecedor do pedido deve ser o vencedor de todos os itens.");
       if (fields.itens[index].valor_unitario !== entry.price) throw fail(400, "O preço do pedido deve ser igual ao preço da licitação.");
@@ -192,8 +212,10 @@ function catalog(db) {
       const returned = old?.quantidade_devolvida === undefined ? 0 : quantity(old.quantidade_devolvida, true);
       const amount = quantity(fields.itens[index].quantidade) - returned;
       if (amount < 0) throw fail(400, "A quantidade não pode ser menor que o saldo já devolvido.");
-      if ((used.get(`${departmentId}:${itemId}`) || 0) + amount > allocation.limit) {
-        throw fail(409, `A quantidade solicitada para ${entry.description} excede o saldo do departamento.`);
+      const limited = tender.limitsByDepartment === true;
+      const consumed = limited ? used.byDepartment.get(`${departmentId}:${itemId}`) || 0 : used.byItem.get(itemId) || 0;
+      if (consumed + amount > (limited ? allocation.limit : entry.total)) {
+        throw fail(409, `A quantidade solicitada para ${entry.description} excede ${limited ? "o saldo do departamento" : "o saldo geral da licitação"}.`);
       }
       Object.assign(fields.itens[index], { tenderItemId: itemId, catalogItemId: entry.itemId, descricao: entry.description, unidade: entry.unit });
       const lot = Number.isSafeInteger(old?.lot) && old.lot > 0 ? old.lot : entry.lot;
@@ -271,19 +293,21 @@ function catalog(db) {
       const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray();
       res.json({ today: today(), tenders: all.map((tender) => ({
         id: tender.id, name: tender.name, ...(tender.number ? { number: tender.number } : {}),
-        ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}), ...(tender.incompleta ? { incompleta: true } : {}),
+        ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}), ...(isIncomplete(tender) ? { incompleta: true } : {}),
         canCreateOrders: canCreateOrders(tender) && tender.items.some((item) => item.supplierId &&
-          item.allocations.some((allocation) => req.session.role !== "solicitador" || req.session.departmentIds.includes(allocation.departmentId)))
+          (tender.limitsByDepartment === true
+            ? item.allocations.some((allocation) => req.session.role !== "solicitador" || req.session.departmentIds.includes(allocation.departmentId))
+            : req.session.role !== "solicitador" || req.session.departmentIds.length > 0))
       })) });
     }));
     app.get("/api/tenders", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ _id: -1 }).toArray();
       const permitted = req.session.role === "solicitador" ? req.session.departmentIds : null;
-      res.json(all.filter((tender) => !permitted || !tender.incompleta).map(publicTender).map((tender) => permitted ? {
+      res.json(all.filter((tender) => !permitted || !isIncomplete(tender)).map(publicTender).map((tender) => permitted ? {
         ...tender,
         items: tender.items.map((item) => ({
           ...item, allocations: item.allocations.filter((allocation) => permitted.includes(allocation.departmentId))
-        })).filter((item) => item.allocations.length)
+        })).filter((item) => tender.limitsByDepartment ? item.allocations.length : permitted.length && item.supplierId)
       } : tender).filter((tender) => tender.items.length));
     }));
     app.get("/api/tenders/:id/items", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
@@ -309,20 +333,23 @@ function catalog(db) {
       }
       const tender = await tenders.findOne({ id: req.params.id });
       if (!tender) throw fail(404, "Licitação não encontrada.");
-      if (tender.incompleta) throw fail(409, "Distribua os limites de todos os itens antes de usar este pregão.");
+      if (isIncomplete(tender)) throw fail(409, "Distribua os limites de todos os itens antes de usar este pregão.");
       const used = await usage(tender.id);
       const permittedEntries = tender.items.filter((entry) =>
-        entry.supplierId && entry.allocations.some((allocation) => allocation.departmentId === departmentId));
+        entry.supplierId && (tender.limitsByDepartment !== true || entry.allocations.some((allocation) => allocation.departmentId === departmentId)));
       const products = await items.find({ id: { $in: permittedEntries.map((entry) => entry.itemId) } },
         { projection: { _id: 0, id: 1, description: 1 } }).toArray();
       const descriptions = new Map(products.map((item) => [item.id, item.description]));
       res.json(tender.items.flatMap((entry) => {
         const allocation = entry.allocations.find((candidate) => candidate.departmentId === departmentId);
-        return allocation && entry.supplierId ? [{ id: entry.id || entry.itemId, itemId: entry.itemId, description: entry.description,
+        const itemId = entry.id || entry.itemId;
+        const limited = tender.limitsByDepartment === true;
+        return entry.supplierId && (!limited || allocation) ? [{ id: itemId, itemId: entry.itemId, description: entry.description,
           fullDescription: descriptions.get(entry.itemId) || "", unit: entry.unit,
           lot: entry.lot, number: entry.number, supplierId: entry.supplierId, supplierName: entry.supplierName,
           supplierCode: entry.supplierCode, price: entry.price, ...(entry.brand ? { brand: entry.brand } : {}),
-          available: (allocation.limit - (used.get(`${departmentId}:${entry.id || entry.itemId}`) || 0)) / 1000 }] : [];
+          available: ((limited ? allocation.limit : entry.total) -
+            (limited ? used.byDepartment.get(`${departmentId}:${itemId}`) || 0 : used.byItem.get(itemId) || 0)) / 1000 }] : [];
       }));
     }));
     app.post("/api/tenders", authenticate, allow("comprador"), wrap(async (req, res) => {

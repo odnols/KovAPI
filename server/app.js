@@ -196,11 +196,11 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       if (await users.findOne({ departmentIds: item.id }, { session })) {
         throw fail(409, "Não é possível excluir um departamento vinculado a usuários.");
       }
-      if (await db.collection("tenders").findOne({ "items.allocations.departmentId": item.id }, { session })) {
+      if (await db.collection("tenders").findOne({ limitsByDepartment: true, "items.allocations.departmentId": item.id }, { session })) {
         throw fail(409, "Não é possível excluir um departamento vinculado a uma licitação.");
       }
-      if (await orders.findOne({ departmentId: item.id, origem: "dispensa" }, { session })) {
-        throw fail(409, "Não é possível excluir um departamento vinculado a uma dispensa.");
+      if (await orders.findOne({ departmentId: item.id }, { session })) {
+        throw fail(409, "Não é possível excluir um departamento vinculado a um pedido.");
       }
       await departments.deleteOne({ id: item.id }, { session });
     });

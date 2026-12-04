@@ -183,7 +183,7 @@ function mountImports(app, db, authenticate, allow, wrap) {
         let tenderId = "";
         if (type === "pregoes") {
           const tender = { id: crypto.randomUUID(), name, importKey, number, expiresOn, items: entries,
-            incompleta: entries.some((entry) => entry.supplierId && !entry.allocations.length), revision: 0 };
+            limitsByDepartment: false, incompleta: false, revision: 0 };
           await db.collection("tenders").insertOne(tender, { session });
           tenderId = tender.id;
         }
