@@ -8,6 +8,26 @@ const { connectDatabase } = require("../server/db");
 const { createApp } = require("../server/app");
 const { hashToken } = require("../server/auth");
 
+test("importações concorrentes não criam pregões duplicados", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
+  process.env.MONGODB_URI = process.env.TEST_MONGODB_URI;
+  process.env.MONGODB_DB = `kova_test_${crypto.randomUUID().replace(/-/g, "")}`;
+  const { client, db } = await connectDatabase();
+  t.after(async () => { await db.dropDatabase(); await client.close(); });
+  const buyer = "2".repeat(64);
+  await db.collection("users").insertOne({ username: "bia", role: "comprador" });
+  await db.collection("sessions").insertOne({ username: "bia", tokenHash: hashToken(buyer), expiresAt: new Date(Date.now() + 60000) });
+  const server = createApp(db, ["http://localhost:5500"]).listen(0);
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}/api/imports`;
+  const body = { type: "pregoes", name: "Pregão", number: "01/2026", expiresOn: "2099-12-31",
+    batches: [[{ lot: 1, number: 1, description: "Papel", unit: "un", quantity: 1, price: null }]] };
+  const send = () => fetch(url, { method: "POST", headers: { Authorization: `Bearer ${buyer}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const responses = await Promise.all([send(), send()]);
+  assert.deepEqual(responses.map((response) => response.status).sort(), [201, 409]);
+  assert.equal(await db.collection("tenders").countDocuments({ name: "Pregão" }), 1);
+});
+
 test("redefinição concorrente usa o token uma vez e revoga sessões no MongoDB", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
   process.env.MONGODB_URI = process.env.TEST_MONGODB_URI;
   process.env.MONGODB_DB = `kova_test_${crypto.randomUUID().replace(/-/g, "")}`;

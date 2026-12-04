@@ -43,9 +43,18 @@ const text = (value, label, max, preserveWhitespace = false) => {
 };
 
 function validateImport(body, preview = false) {
-  const { type, items } = body || {};
-  if (!["pregoes", "fornecedores", "itens"].includes(type) || !Array.isArray(items) || !items.length || items.length > 200) {
-    throw fail(400, "Selecione o tipo e informe entre 1 e 200 registros.");
+  const { type } = body || {};
+  let items = body?.items;
+  if (body?.batches !== undefined) {
+    if (type !== "pregoes" || items !== undefined || !Array.isArray(body.batches) || !body.batches.length ||
+        body.batches.length > 5 || body.batches.some((batch) => !Array.isArray(batch) || !batch.length || batch.length > 200)) {
+      throw fail(400, "Informe até 5 blocos de 1 a 200 itens de pregão.");
+    }
+    items = body.batches.flat();
+  }
+  const maxItems = type === "pregoes" && (preview || body?.batches !== undefined) ? 1000 : 200;
+  if (!["pregoes", "fornecedores", "itens"].includes(type) || !Array.isArray(items) || !items.length || items.length > maxItems) {
+    throw fail(400, `Selecione o tipo e informe entre 1 e ${maxItems} registros.`);
   }
   const name = type === "pregoes" ? text(body.name, "a identificação do pregão", 120) : "";
   const number = type === "pregoes" ? text(body.number, "o número do pregão", 30) : "";
@@ -125,10 +134,13 @@ function mountImports(app, db, authenticate, allow, wrap) {
       response = await transaction(db, async (session) => {
         await db.collection("counters").findOneAndUpdate({ _id: "imports" }, { $inc: { value: 1 } },
           { upsert: true, returnDocument: "after", session });
-        const importKey = type === "pregoes" ? `pregao:${number.replace(/^0+(?=\d)/, "")}` : "";
-        if (type === "pregoes" && (await db.collection("tenders").findOne({ importKey }, { session }) ||
-            await db.collection("tenders").findOne({ name }, { session }))) {
-          throw fail(409, "Este pregão já está cadastrado. Nenhuma alteração foi salva.");
+        if (type === "pregoes") {
+          const tenders = await db.collection("tenders").find({}, { session, projection: { name: 1, number: 1 } }).toArray();
+          const numberKey = number.replace(/^0+(?=\d)/, "");
+          if (tenders.some((tender) => typeof tender.name === "string" && typeof tender.number === "string" &&
+              key(tender.name) === key(name) && tender.number.trim().replace(/^0+(?=\d)/, "") === numberKey)) {
+            throw fail(409, "Já existe um pregão com este nome e número. Nenhuma alteração foi salva.");
+          }
         }
         const suppliers = await db.collection("suppliers").find({}, { session }).toArray();
         const units = await db.collection("units").find({}, { session }).toArray();
@@ -182,7 +194,7 @@ function mountImports(app, db, authenticate, allow, wrap) {
         }
         let tenderId = "";
         if (type === "pregoes") {
-          const tender = { id: crypto.randomUUID(), name, importKey, number, expiresOn, items: entries,
+          const tender = { id: crypto.randomUUID(), name, number, expiresOn, items: entries,
             limitsByDepartment: false, incompleta: false, revision: 0 };
           await db.collection("tenders").insertOne(tender, { session });
           tenderId = tender.id;

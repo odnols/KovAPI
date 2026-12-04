@@ -319,8 +319,45 @@ test("importa pregão a partir de planilha revisada e rejeita dados inseguros", 
   sheet.getCell("G5").value = { formula: "1+1", result: 2 };
   assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
   sheet.getCell("G5").value = 25.5;
-  sheet.getRow(205).values = [2, 1, "Outro", "Marca", "UN", 1, 1, "01234567000189", "Fornecedor"];
+  sheet.getRow(1005).values = [2, 1, "Outro", "Marca", "UN", 1, 1, "01234567000189", "Fornecedor"];
   assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
+});
+
+test("importação em blocos valida itens e identifica pregões por nome e número", async (t) => {
+  const { request, token, records } = await setup(t);
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Pregão");
+  sheet.getCell("B1").value = "Pregão exemplo";
+  sheet.getCell("B2").value = "010/2026";
+  sheet.getRow(4).values = headers;
+  for (let i = 1; i <= 1000; i++) sheet.getRow(i + 4).values = [1, i, "Papel", "", "un", 1, null, "", ""];
+  const form = new FormData();
+  form.append("type", "pregoes");
+  form.append("file", new Blob([await workbook.xlsx.writeBuffer()]), "pregao.xlsx");
+  const previewResponse = await request("/api/imports/preview", { method: "POST", token: token("2"), body: form });
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json();
+  assert.equal(preview.items.length, 1000);
+  const batches = Array.from({ length: 5 }, (_, index) => preview.items.slice(index * 200, (index + 1) * 200));
+  const post = (body) => request("/api/imports", { method: "POST", token: token("2"), body });
+  const base = { type: "pregoes", name: preview.name, number: preview.number, expiresOn: "2099-12-31", batches };
+  records.tenders.push({ id: "legacy", name: "Pregão legado", number: "0010/2026", importKey: "pregao:10/2026", items: [] });
+  assert.equal((await post({ ...base, name: "Pregão legado" })).status, 409);
+  const duplicate = [batches[0], [{ ...batches[1][0], number: 1 }]];
+  assert.equal((await post({ ...base, batches: duplicate })).status, 400);
+  assert.equal(records.tenders.length, 2);
+  assert.equal((await post({ ...base, batches: [preview.items.slice(0, 201)] })).status, 400);
+  assert.equal((await post({ ...base, batches: [...batches, [preview.items[0]]] })).status, 400);
+  assert.equal((await post(base)).status, 201);
+  assert.equal(records.tenders.at(-1).items.length, 1000);
+  const imported = records.tenders.at(-1);
+  const edit = { name: imported.name, expiresOn: imported.expiresOn, items: imported.items.map((item) => ({
+    ...item, total: item.total / 1000
+  })) };
+  assert.equal((await request(`/api/tenders/${imported.id}`, { method: "PUT", token: token("2"), body: edit })).status, 200);
+  assert.equal((await post({ ...base, name: "  PREGÃO   EXEMPLO ", number: "10/2026" })).status, 409);
+  assert.equal((await post({ ...base, name: "Outro pregão" })).status, 201);
+  assert.equal((await post({ ...base, number: "11/2026" })).status, 201);
 });
 
 test("exclui somente licitações sem pedidos e exige permissão de comprador", async (t) => {
@@ -485,7 +522,7 @@ test("importação reutiliza cadastros e disponibiliza o pregão para uso geral"
   assert.ok((await (await request("/api/tenders", { token: token("1") })).json()).some((entry) => entry.id === tender.id));
   assert.equal((await request("/api/imports", { method: "POST", token: token("2"), body: payload })).status, 409);
   assert.equal((await request("/api/imports", { method: "POST", token: token("2"),
-    body: { ...payload, name: "Outro nome", number: "10/2026" } })).status, 409);
+    body: { ...payload, name: "Outro nome", number: "10/2026" } })).status, 201);
   const edit = { name: tender.name, expiresOn: tender.expiresOn, limitsByDepartment: true, items: tender.items.map((entry, index) => ({
     ...entry, total: entry.total / 1000, allocations: index === 0 ? [{ departmentId: departmentC, limit: 5 }] : []
   })) };

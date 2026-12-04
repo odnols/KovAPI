@@ -24,7 +24,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   if (trustProxy) app.set("trust proxy", trustProxy);
   app.use(helmet());
   app.use(cors({ origin: origins }));
-  app.use("/api/imports", express.json({ limit: "4mb" }));
+  app.use("/api/imports", express.json({ limit: "16mb" }));
+  app.use("/api/tenders", express.json({ limit: "4mb" }));
   app.use(express.json({ limit: "256kb" }));
   app.use((req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
   const wrap = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);

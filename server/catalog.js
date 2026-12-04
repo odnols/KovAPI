@@ -68,8 +68,8 @@ function catalog(db) {
   const validateTender = async (body, session, existingId) => {
     const title = name(body?.name);
     const expiresOn = expirationDate(body?.expiresOn);
-    if (!Array.isArray(body?.items) || !body.items.length || body.items.length > 200) {
-      throw fail(400, "Informe entre 1 e 200 itens na licitação.");
+    if (!Array.isArray(body?.items) || !body.items.length || body.items.length > 1000) {
+      throw fail(400, "Informe entre 1 e 1000 itens na licitação.");
     }
     const ids = new Set();
     const itemNumbers = new Set();

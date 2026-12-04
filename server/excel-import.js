@@ -67,11 +67,11 @@ async function loadWorkbook(buffer) {
   return workbook;
 }
 
-function checkSheet(sheet, expected, headerRow, label) {
-  if (!sheet || sheet.rowCount > headerRow + 200 || sheet.columnCount > expected.length ||
+function checkSheet(sheet, expected, headerRow, label, maxRecords = 200) {
+  if (!sheet || sheet.rowCount > headerRow + maxRecords || sheet.columnCount > expected.length ||
       sheet.getRow(headerRow).values.slice(1).length !== expected.length ||
       expected.some((header, index) => sheet.getRow(headerRow).getCell(index + 1).value !== header)) {
-    throw fail(400, `Use o modelo de ${label} sem alterar os cabeçalhos, com até 200 linhas de registros.`);
+    throw fail(400, `Use o modelo de ${label} sem alterar os cabeçalhos, com até ${maxRecords} linhas de registros.`);
   }
 }
 
@@ -81,7 +81,7 @@ async function extractTenderWorkbook(buffer) {
   const legacy = sheet?.getRow(4).getCell(1).value === "Item";
   const hasBrand = !legacy || sheet?.getRow(4).values[9] === "Marca";
   const expected = legacy ? (hasBrand ? legacyBrandHeaders : legacyHeaders) : headers;
-  checkSheet(sheet, expected, 4, "pregão");
+  checkSheet(sheet, expected, 4, "pregão", 1000);
   const name = cellValue(sheet.getRow(1), 2, "a identificação do pregão");
   const number = cellValue(sheet.getRow(2), 2, "o número do pregão");
   const items = [];
