@@ -221,6 +221,70 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       username, displayName: displayName || username, email: email || "", role, accountStatus: accountStatus || "approved"
     })));
   }));
+  app.patch("/api/users/:username", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const body = req.body || {};
+    const hasEmail = Object.hasOwn(body, "email");
+    const hasRole = Object.hasOwn(body, "role");
+    if (!hasEmail && !hasRole) throw fail(400, "Informe ao menos um campo para atualizar.");
+    if (!hasRole && Object.hasOwn(body, "departmentIds")) throw fail(400, "Informe um perfil para atualizar departamentos.");
+    const email = hasEmail ? normalizeEmail(body.email) : "";
+
+    let updated;
+    try {
+      updated = await transaction(db, async (session) => {
+        const existing = await users.findOne({ username: req.params.username }, { session });
+        if (!existing) throw fail(404, "Usuário não encontrado.");
+        if (hasEmail && existing.role === "administrador" && req.session.role !== "administrador") {
+          throw fail(403, "Somente administradores podem alterar o e-mail de um administrador.");
+        }
+
+        const fields = {};
+        const unset = {};
+        if (hasEmail) {
+          const other = await users.findOne({ emailKey: email }, { session });
+          if (other && other.username !== existing.username) throw fail(409, "Este e-mail já está vinculado a outra conta.");
+          Object.assign(fields, {
+            email, emailKey: email, emailChangedBy: req.session.username, emailChangedAt: new Date()
+          });
+          Object.assign(unset, {
+            passwordResetHash: "", passwordResetExpiresAt: "", passwordResetSentAt: ""
+          });
+        }
+        if (hasRole) {
+          if (existing.role === "administrador" && req.session.role !== "administrador") {
+            throw fail(403, "Somente administradores podem alterar o perfil de um administrador.");
+          }
+          if (existing.role === "fornecedor") throw fail(400, "Não é possível alterar o perfil de um fornecedor.");
+          if (!["solicitador", "comprador"].includes(body.role)) {
+            throw fail(400, "Perfil inválido. Apenas 'solicitador' ou 'comprador' são permitidos.");
+          }
+          Object.assign(fields, { role: body.role, roleChangedBy: req.session.username, roleChangedAt: new Date() });
+          if (body.role === "solicitador") {
+            fields.departmentIds = validateDepartmentIds(body.departmentIds === undefined ? existing.departmentIds : body.departmentIds);
+            await reserveDepartments(db, fields.departmentIds, session);
+          } else {
+            fields.departmentIds = [];
+          }
+        }
+
+        const result = await users.findOneAndUpdate(
+          { username: existing.username, role: existing.role },
+          { $set: fields, ...(hasEmail ? { $unset: unset } : {}) },
+          { returnDocument: "after", projection: { _id: 0, passwordHash: 0 }, session }
+        );
+        if (!result) throw fail(409, "Usuário alterado. Atualize e tente novamente.");
+        return result;
+      });
+    } catch (error) {
+      if (error.code === 11000) throw fail(409, "Este e-mail já está vinculado a outra conta.");
+      throw error;
+    }
+
+    res.json({
+      username: updated.username, email: updated.email || "", role: updated.role,
+      departmentIds: updated.departmentIds || []
+    });
+  }));
   app.patch("/api/users/:username/email", authenticate, allow("comprador"), wrap(async (req, res) => {
     const email = normalizeEmail(req.body?.email);
     const existing = await users.findOne({ username: req.params.username });

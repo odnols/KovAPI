@@ -1067,6 +1067,40 @@ test("gestão de e-mail protege administradores e invalida links anteriores", as
   assert.equal((await update("admin", "admin2@example.test", token("4"))).status, 200);
 });
 
+test("atualização combinada de usuário salva e-mail e perfil na mesma operação", async (t) => {
+  const { request, records, token } = await setup(t);
+  const update = (username, body, auth = token("2")) => request(`/api/users/${username}`, { method: "PATCH", token: auth, body });
+
+  const anaResponse = await update("ana", { email: "ANA@example.test", role: "comprador" });
+  assert.equal(anaResponse.status, 200);
+  assert.deepEqual(await anaResponse.json(), {
+    username: "ana", email: "ana@example.test", role: "comprador", departmentIds: []
+  });
+  assert.equal(records.users.find((user) => user.username === "ana").role, "comprador");
+
+  const departmentRevision = records.departments.find((department) => department.id === departmentB).revision;
+  assert.equal((await update("bia", {
+    email: "ana@example.test", role: "solicitador", departmentIds: [departmentB]
+  })).status, 409);
+  assert.equal(records.users.find((user) => user.username === "bia").role, "comprador");
+  assert.equal(records.users.find((user) => user.username === "bia").email, undefined);
+  assert.equal(records.departments.find((department) => department.id === departmentB).revision, departmentRevision);
+
+  assert.equal((await update("bia", {
+    email: "nao-salvar@example.test", role: "solicitador", departmentIds: []
+  })).status, 400);
+  assert.equal(records.users.find((user) => user.username === "bia").email, undefined);
+  assert.equal((await update("ana", {}, token("2"))).status, 400);
+
+  const biaResponse = await update("bia", {
+    email: "bia@example.test", role: "solicitador", departmentIds: [departmentA]
+  });
+  assert.equal(biaResponse.status, 200);
+  assert.equal(records.users.find((user) => user.username === "bia").email, "bia@example.test");
+  assert.deepEqual(records.users.find((user) => user.username === "bia").departmentIds, [departmentA]);
+  assert.equal((await update("ana", { email: "sem-permissao@example.test" }, token("3"))).status, 403);
+});
+
 test("alteração de tipo de usuário é restrita e gerenciada por compradores", async (t) => {
   const { request, records, token } = await setup(t);
   const buyer = token("2");
