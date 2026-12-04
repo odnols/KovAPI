@@ -58,6 +58,8 @@ Compradores podem enviar `POST /api/imports/preview` em multipart com `type` e `
 
 As células de texto podem conter formatação parcial; fórmulas continuam sendo recusadas. Identificação e número do pregão são lidos de B1 e B2 e enviados na confirmação.
 
+A planilha de pregão usa as colunas `Lote`, `Item`, `Descrição completa`, `Marca`, `Unidade`, `Quantidade`, `Preço unitário`, `CPF/CNPJ` e `Fornecedor`, nessa ordem. Os modelos anteriores, com ou sem a coluna `Marca`, continuam aceitos.
+
 Itens aceitam nome abreviado de até 100 caracteres e descrição completa de até 2000. Na importação de pregões, itens novos recebem como nome abreviado o início da descrição completa, limitado a 100 caracteres sem cortar palavras; cadastros existentes não são alterados. A disponibilidade da licitação inclui `fullDescription` do item cadastrado para consulta na criação do pedido.
 
 `GET /api/tenders/summary` lista os pregões e datas para solicitadores e compradores e indica em `canCreateOrders` se o pregão está vigente, completo e tem itens com vencedor acessíveis aos departamentos da conta. A disponibilidade de saldo é conferida separadamente. Novos pedidos são recusados a partir da data de expiração, inclusive, ou quando a data não está cadastrada. Pedidos existentes continuam editáveis. A data atual usa o fuso `America/Sao_Paulo`.

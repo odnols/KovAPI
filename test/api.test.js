@@ -254,7 +254,7 @@ test("importa pregão a partir de planilha revisada e rejeita dados inseguros", 
   sheet.getCell("B1").value = "Pregão exemplo";
   sheet.getCell("B2").value = "010/2026";
   sheet.getRow(4).values = headers;
-  sheet.getRow(5).values = [1, null, "Papel A4", "PACOTE", 10.5, 25.5, "Fornecedor", "01234567000189", "Marca A"];
+  sheet.getRow(5).values = [3, 7, "Papel A4", "Marca A", "PACOTE", 10.5, 25.5, "01234567000189", "Fornecedor"];
   const form = async (type = "pregoes", filename = "pregao.xlsx", book = workbook) => {
     const data = new FormData();
     data.append("type", type);
@@ -266,7 +266,7 @@ test("importa pregão a partir de planilha revisada e rejeita dados inseguros", 
   const response = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() });
   assert.equal(response.status, 200);
   const preview = await response.json();
-  assert.deepEqual(preview.items[0], { number: 1, lot: 1, description: "Papel A4", unit: "Pacote",
+  assert.deepEqual(preview.items[0], { number: 7, lot: 3, description: "Papel A4", unit: "Pacote",
     quantity: 10.5, price: 25.5, supplierName: "Fornecedor", supplierCnpj: "01234567000189", brand: "Marca A" });
   assert.equal((await request("/api/imports", { method: "POST", token: token("2"), body: {
     type: "pregoes", ...preview, expiresOn: "2099-12-31", items: [{ ...preview.items[0], brand: "  " }]
@@ -289,31 +289,37 @@ test("importa pregão a partir de planilha revisada e rejeita dados inseguros", 
   const formulaDescription = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() });
   assert.equal(formulaDescription.status, 400);
   sheet.getCell("C5").value = "Papel A4";
-  sheet.getCell("I5").value = null;
+  sheet.getCell("D5").value = null;
   const blankBrand = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() });
   assert.equal((await blankBrand.json()).items[0].brand, "");
   const oldWorkbook = new ExcelJS.Workbook();
   const oldSheet = oldWorkbook.addWorksheet("Pregão");
   oldSheet.getCell("B1").value = "Pregão exemplo";
   oldSheet.getCell("B2").value = "010/2026";
-  oldSheet.getRow(4).values = headers.slice(0, 8);
+  oldSheet.getRow(4).values = ["Item", "Lote", "Descrição completa", "Unidade", "Quantidade", "Preço unitário", "Fornecedor", "CPF/CNPJ"];
   oldSheet.getRow(5).values = [1, null, "Papel A4", "PACOTE", 10.5, 25.5, "Fornecedor", "01234567000189"];
   const legacy = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("pregoes", "pregao.xlsx", oldWorkbook) });
   assert.equal(legacy.status, 200);
   assert.equal((await legacy.json()).items[0].brand, "");
+  oldSheet.getCell("I4").value = "Marca";
+  oldSheet.getCell("I5").value = "Marca antiga";
+  const legacyBrand = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("pregoes", "pregao.xlsx", oldWorkbook) });
+  assert.equal(legacyBrand.status, 200);
+  assert.equal((await legacyBrand.json()).items[0].brand, "Marca antiga");
+  oldSheet.getCell("I4").value = null;
+  oldSheet.getCell("I5").value = null;
   oldSheet.getRow(5).values = [1, null, "Papel A4", "PACOTE", 10.5];
   const desert = await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form("pregoes", "pregao.xlsx", oldWorkbook) });
   assert.equal(desert.status, 200);
   assert.deepEqual([(await desert.json()).items[0].price], [null]);
-  sheet.getCell("I4").value = "Marca";
-  sheet.getCell("I5").value = "Marca A";
+  sheet.getCell("D5").value = "Marca A";
   sheet.getCell("H5").value = 1234567000189;
   assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
   sheet.getCell("H5").value = "01234567000189";
-  sheet.getCell("F5").value = { formula: "1+1", result: 2 };
+  sheet.getCell("G5").value = { formula: "1+1", result: 2 };
   assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
-  sheet.getCell("F5").value = 25.5;
-  sheet.getRow(205).values = [2, 1, "Outro", "UN", 1, 1, "Fornecedor", "01234567000189"];
+  sheet.getCell("G5").value = 25.5;
+  sheet.getRow(205).values = [2, 1, "Outro", "Marca", "UN", 1, 1, "01234567000189", "Fornecedor"];
   assert.equal((await request("/api/imports/preview", { method: "POST", token: token("2"), body: await form() })).status, 400);
 });
 
@@ -338,7 +344,7 @@ test("descrições longas de pregão são importadas e disponibilizadas com nome
   sheet.getCell("B1").value = "Pregão longo";
   sheet.getCell("B2").value = "101/2026";
   sheet.getRow(4).values = headers;
-  sheet.getRow(5).values = [1, 1, description, "un", 2, null, "", "", ""];
+  sheet.getRow(5).values = [1, 1, description, "", "un", 2, null, "", ""];
   const form = async () => {
     const data = new FormData();
     data.append("type", "pregoes");
