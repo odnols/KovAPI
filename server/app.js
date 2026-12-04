@@ -27,8 +27,8 @@ function createApp(db, origins, trustProxy = 0) {
   const departments = db.collection("departments");
 
   app.get("/api/departments", wrap(async (req, res) => {
-    const items = await departments.find({}, { projection: { _id: 0, id: 1, name: 1 } }).sort({ name: 1 }).toArray();
-    res.json(items.map(({ id, name }) => ({ id, name })));
+    const items = await departments.find({}, { projection: { _id: 0, id: 1, name: 1, color: 1 } }).sort({ name: 1 }).toArray();
+    res.json(items.map(({ id, name, color }) => ({ id, name, color: color || "" })));
   }));
   app.post("/api/register", rateLimit({
     windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false,
@@ -132,24 +132,25 @@ function createApp(db, origins, trustProxy = 0) {
   }));
   const catalogs = catalog(db);
   catalogs.mount(app, authenticate, allow, wrap);
-  const departmentName = (value) => {
+  const departmentName = (value, color = "") => {
     if (typeof value !== "string") throw fail(400, "Informe o nome do departamento.");
     const name = value.trim().replace(/\s+/g, " ");
     if (name.length < 2 || name.length > 120) throw fail(400, "O nome deve ter de 2 a 120 caracteres.");
-    return { name, nameKey: name.normalize("NFKC").toLocaleLowerCase("pt-BR") };
+    const colorValue = typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : "";
+    return { name, nameKey: name.normalize("NFKC").toLocaleLowerCase("pt-BR"), color: colorValue };
   };
   app.post("/api/departments", authenticate, allow("comprador"), wrap(async (req, res) => {
-    const fields = departmentName(req.body?.name);
+    const fields = departmentName(req.body?.name, req.body?.color);
     const item = { id: crypto.randomUUID(), ...fields, revision: 0 };
     try { await departments.insertOne(item); }
     catch (error) {
       if (error.code === 11000) return res.status(409).json({ error: "Já existe um departamento com este nome." });
       throw error;
     }
-    res.status(201).json({ id: item.id, name: item.name });
+    res.status(201).json({ id: item.id, name: item.name, color: item.color });
   }));
   app.patch("/api/departments/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
-    const fields = departmentName(req.body?.name);
+    const fields = departmentName(req.body?.name, req.body?.color);
     let item;
     try {
       item = await departments.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { returnDocument: "after" });
@@ -158,7 +159,7 @@ function createApp(db, origins, trustProxy = 0) {
       throw error;
     }
     if (!item) return res.status(404).json({ error: "Departamento não encontrado." });
-    res.json({ id: item.id, name: item.name });
+    res.json({ id: item.id, name: item.name, color: item.color || "" });
   }));
   app.delete("/api/departments/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
     await transaction(db, async (session) => {

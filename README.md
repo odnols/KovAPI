@@ -11,6 +11,8 @@ API Node.js para o site Kova, com MongoDB. Este projeto é independente do site 
 5. Em produção, configure as mesmas variáveis no provedor de hospedagem da API. Use HTTPS e configure `TRUST_PROXY` com a quantidade exata de proxies confiáveis entre o cliente e a API; deixe `0` se a API receber conexões diretamente.
 6. No projeto do site, configure `window.API_BASE_URL` em `config/config.js` com a URL HTTPS pública da API, sem barra final. Não inclua credenciais nesse arquivo.
 
+`GET /api/health` retorna HTTP 503 durante a inicialização e `{"ready":true}` quando a API está pronta. O site aguarda essa verificação antes de enviar o login. Publique a API atualizada antes do site.
+
 O arquivo `.env` e o diretório `node_modules` não devem ser publicados. A limitação de tentativas de login é por IP e por processo; em hospedagens com múltiplas instâncias, configure limitação compartilhada no proxy ou provedor.
 
 ## Contas

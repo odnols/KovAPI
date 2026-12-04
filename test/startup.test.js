@@ -43,12 +43,32 @@ async function start(t) {
 
 test("responde 503 enquanto o banco conecta e atende após a inicialização", async (t) => {
   const { child, url } = await start(t);
+  const origin = "http://localhost:5500";
+  const preflight = await fetch(`${url}/api/login`, {
+    method: "OPTIONS",
+    headers: { Origin: origin, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type" }
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get("access-control-allow-origin"), origin);
+  const denied = await fetch(`${url}/api/health`, { headers: { Origin: "https://example.invalid" } });
+  assert.equal(denied.headers.get("access-control-allow-origin"), null);
+  const health = await fetch(`${url}/api/health`, { headers: { Origin: origin } });
+  assert.equal(health.status, 503);
+  assert.equal(health.headers.get("access-control-allow-origin"), origin);
+  assert.deepEqual(await health.json(), { error: "API em inicialização." });
+  const login = await fetch(`${url}/api/login`, { method: "POST", headers: { Origin: origin } });
+  assert.equal(login.status, 503);
+  assert.equal(login.headers.get("access-control-allow-origin"), origin);
   const pending = await fetch(url);
   assert.equal(pending.status, 503);
   assert.deepEqual(await pending.json(), { error: "API em inicialização." });
   const ready = once(child.stdout, "data");
   child.send("success");
   await ready;
+  const readyHealth = await fetch(`${url}/api/health`, { headers: { Origin: origin } });
+  assert.equal(readyHealth.status, 200);
+  assert.equal(readyHealth.headers.get("access-control-allow-origin"), origin);
+  assert.deepEqual(await readyHealth.json(), { ready: true });
   const response = await fetch(url);
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "pronta");

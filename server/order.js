@@ -28,6 +28,13 @@ function validateOrder(input) {
     }
     return value;
   };
+  const uuid = (value, required = true) => {
+    if (required && typeof value !== "string") throw new Error("Selecione um local de entrega.");
+    if (typeof value !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)) {
+      return "";
+    }
+    return value;
+  };
   const codigo = text(input.codigo_fornecedor, 16);
   if (!/^[0-9a-f]{16}$/.test(codigo)) throw new Error("Código de fornecedor inválido.");
   if (!Array.isArray(input.itens) || !input.itens.length || input.itens.length > 500) {
@@ -58,11 +65,12 @@ function validateOrder(input) {
   if (!["", "AF", "OS"].includes(tipoDocumento)) throw new Error("Selecione AF ou OS.");
   const numeroDocumento = text(input.AF, 80, false);
   if (numeroDocumento && !/^\d+$/.test(numeroDocumento)) throw new Error("O número da AF ou OS deve conter apenas dígitos.");
+  const deliveryLocationId = uuid(input.deliveryLocationId, true);
   return {
     fields: {
       data: date(input.data), data_entrega: date(input.data_entrega), descricao: text(input.descricao, 180),
       fornecedor: text(input.fornecedor, 180), codigo_fornecedor: codigo, AF: numeroDocumento, tipo_documento: tipoDocumento,
-      itens, total, valor_entregue, valor_aberto: round(total - valor_entregue)
+      deliveryLocationId, itens, total, valor_entregue, valor_aberto: round(total - valor_entregue)
     },
     comments: novos.map((comment) => text(comment, 2000))
   };

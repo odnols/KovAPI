@@ -21,6 +21,7 @@ async function connectDatabase() {
       db.collection("units").createIndex({ id: 1 }, { unique: true }),
       db.collection("catalogItems").createIndex({ id: 1 }, { unique: true }),
       db.collection("tenders").createIndex({ id: 1 }, { unique: true }),
+      db.collection("deliveryLocations").createIndex({ id: 1 }, { unique: true }),
       db.collection("users").createIndex({ departmentIds: 1 }),
       db.collection("invoices").createIndex({ orderId: 1 }),
       db.collection("sessions").createIndex({ tokenHash: 1 }, { unique: true }),

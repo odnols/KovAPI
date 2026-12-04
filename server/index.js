@@ -1,6 +1,7 @@
 "use strict";
 
 const http = require("node:http");
+const cors = require("cors");
 const { connectDatabase } = require("./db");
 const { createApp } = require("./app");
 
@@ -16,10 +17,19 @@ async function main() {
   let app;
   let client;
   let stopping = false;
+  const startupCors = cors({ origin: origins });
   const server = http.createServer((req, res) => {
+    if (req.url === "/api/health" && req.method === "GET") {
+      return startupCors(req, res, () => {
+        res.writeHead(app ? 200 : 503, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify(app ? { ready: true } : { error: "API em inicialização." }));
+      });
+    }
     if (app) return app(req, res);
-    res.writeHead(503, { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "5" });
-    res.end(JSON.stringify({ error: "API em inicialização." }));
+    startupCors(req, res, () => {
+      res.writeHead(503, { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "5" });
+      res.end(JSON.stringify({ error: "API em inicialização." }));
+    });
   });
   async function shutdown() {
     if (stopping) return;

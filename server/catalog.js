@@ -17,12 +17,25 @@ const name = (value) => {
   }
   return value.trim().replace(/\s+/g, " ");
 };
+const abbreviation = (value) => {
+  if (typeof value !== "string" || value.trim().length < 1 || value.trim().length > 20) {
+    throw fail(400, "Informe uma abreviação com até 20 caracteres.");
+  }
+  return value.trim().replace(/\s+/g, " ");
+};
+const description = (value) => {
+  if (typeof value !== "string" || value.trim().length > 300) {
+    throw fail(400, "Informe uma descrição com até 300 caracteres.");
+  }
+  return value.trim().replace(/\s+/g, " ");
+};
 
 function catalog(db) {
   const units = db.collection("units");
   const items = db.collection("catalogItems");
   const tenders = db.collection("tenders");
   const orders = db.collection("orders");
+  const deliveryLocations = db.collection("deliveryLocations");
 
   const usage = async (tenderId, session, excludedId) => {
     const records = await orders.find({ tenderId }, { session }).toArray();
@@ -130,10 +143,29 @@ function catalog(db) {
       if (typeof req.body?.name !== "string" || !req.body.name.trim() || req.body.name.trim().length > 120) {
         throw fail(400, "Informe uma unidade de medida com até 120 caracteres.");
       }
-      const unit = { id: crypto.randomUUID(), name: req.body.name.trim().replace(/\s+/g, " ") };
+      const abbr = abbreviation(req.body?.abbreviation || "");
+      const unit = { id: crypto.randomUUID(), name: req.body.name.trim().replace(/\s+/g, " "), abbreviation: abbr, description: description(req.body?.description || "") };
       await units.insertOne(unit);
       delete unit._id;
       res.status(201).json(unit);
+    }));
+    app.patch("/api/units/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+      if (typeof req.body?.name !== "string" || !req.body.name.trim() || req.body.name.trim().length > 120) {
+        throw fail(400, "Informe uma unidade de medida com até 120 caracteres.");
+      }
+      const abbr = abbreviation(req.body?.abbreviation || "");
+      const fields = { name: req.body.name.trim().replace(/\s+/g, " "), abbreviation: abbr, description: description(req.body?.description || "") };
+      const unit = await units.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { returnDocument: "after" });
+      if (!unit) throw fail(404, "Unidade não encontrada.");
+      delete unit._id;
+      res.json(unit);
+    }));
+    app.delete("/api/units/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+      const item = await items.findOne({ unitId: req.params.id });
+      if (item) throw fail(409, "Não é possível excluir uma unidade vinculada a itens.");
+      const result = await units.deleteOne({ id: req.params.id });
+      if (!result.deletedCount) throw fail(404, "Unidade não encontrada.");
+      res.status(204).end();
     }));
     app.get("/api/catalog-items", authenticate, allow("comprador"), wrap(async (req, res) => {
       res.json(await items.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray());
@@ -141,10 +173,30 @@ function catalog(db) {
     app.post("/api/catalog-items", authenticate, allow("comprador"), wrap(async (req, res) => {
       const unit = await units.findOne({ id: req.body?.unitId });
       if (!unit) throw fail(400, "Selecione uma unidade de medida cadastrada.");
-      const item = { id: crypto.randomUUID(), name: name(req.body?.name), unitId: unit.id, unit: unit.name };
+      const abbr = abbreviation(req.body?.abbreviation || "");
+      const desc = description(req.body?.description || "");
+      const item = { id: crypto.randomUUID(), name: name(req.body?.name), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name };
       await items.insertOne(item);
       delete item._id;
       res.status(201).json(item);
+    }));
+    app.patch("/api/catalog-items/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+      const unit = await units.findOne({ id: req.body?.unitId });
+      if (!unit) throw fail(400, "Selecione uma unidade de medida cadastrada.");
+      const abbr = abbreviation(req.body?.abbreviation || "");
+      const desc = description(req.body?.description || "");
+      const fields = { name: name(req.body?.name), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name };
+      const item = await items.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { returnDocument: "after" });
+      if (!item) throw fail(404, "Item não encontrado.");
+      delete item._id;
+      res.json(item);
+    }));
+    app.delete("/api/catalog-items/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+      const tender = await tenders.findOne({ "items.itemId": req.params.id });
+      if (tender) throw fail(409, "Não é possível excluir um item vinculado a uma licitação.");
+      const result = await items.deleteOne({ id: req.params.id });
+      if (!result.deletedCount) throw fail(404, "Item não encontrado.");
+      res.status(204).end();
     }));
     app.get("/api/tenders", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray();
@@ -188,6 +240,31 @@ function catalog(db) {
         return { ...existing, ...fields };
       });
       res.json(publicTender(tender));
+    }));
+    app.get("/api/delivery-locations", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
+      res.json(await deliveryLocations.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray());
+    }));
+    app.post("/api/delivery-locations", authenticate, allow("comprador"), wrap(async (req, res) => {
+      const address = name(req.body?.name);
+      const desc = description(req.body?.description || "");
+      const location = { id: crypto.randomUUID(), name: address, description: desc };
+      await deliveryLocations.insertOne(location);
+      delete location._id;
+      res.status(201).json(location);
+    }));
+    app.patch("/api/delivery-locations/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+      const address = name(req.body?.name);
+      const desc = description(req.body?.description || "");
+      const fields = { name: address, description: desc };
+      const location = await deliveryLocations.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { returnDocument: "after" });
+      if (!location) throw fail(404, "Local de entrega não encontrado.");
+      delete location._id;
+      res.json(location);
+    }));
+    app.delete("/api/delivery-locations/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+      const result = await deliveryLocations.deleteOne({ id: req.params.id });
+      if (!result.deletedCount) throw fail(404, "Local de entrega não encontrado.");
+      res.status(204).end();
     }));
   };
   return { mount, validateOrder };
