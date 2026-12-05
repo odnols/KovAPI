@@ -306,7 +306,7 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
       allocations: [{ departmentId: departments[0], limit: 15 }, ...tenderData.items[0].allocations.slice(1)] }] })).status, 409);
     const second = { ...order, itens: [{ ...order.itens[0], quantidade: 9 }] };
     assert.equal((await request("/api/orders", requester, "POST", second)).status, 201);
-    assert.equal((await request("/api/orders", requester, "POST", { ...second, itens: [{ ...second.itens[0], quantidade: 0.001 }] })).status, 409);
+    assert.equal((await request("/api/orders", requester, "POST", { ...second, itens: [{ ...second.itens[0], quantidade: 1 }] })).status, 409);
     assert.equal((await request(`/api/orders/${saved.id}/status`, buyer, "PATCH", { status: "em aberto", versao: 1, AF: "22" })).status, 200);
     assert.equal((await request(`/api/orders/${saved.id}/status`, buyer, "PATCH", { status: "concluido", versao: 2 })).status, 200);
     availability = await (await request(`/api/tenders/${tender.id}/availability?departmentId=${departments[0]}`, requester)).json();

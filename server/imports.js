@@ -87,6 +87,7 @@ function validateImport(body, preview = false) {
       const brand = item.brand === undefined ? "" : item.brand;
       record.brand = typeof brand === "string" && !brand.trim() && (preview || !record.supplier) ? "" : text(brand, "a marca", 120);
       const { lot, number, quantity, price } = item;
+      if (!preview && !Number.isSafeInteger(quantity)) throw fail(400, "Informe quantidades inteiras para os itens.");
       if (!Number.isSafeInteger(lot) || lot < 1 || !Number.isSafeInteger(number) || number < 1 ||
           typeof quantity !== "number" || !Number.isFinite(quantity) || quantity <= 0 || quantity > 1e9 ||
           Math.abs(quantity * 1000 - Math.round(quantity * 1000)) > 1e-6 ||

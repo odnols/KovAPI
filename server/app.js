@@ -416,6 +416,10 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   const systemComment = (texto, session, category) => ({ tipo: "sistema", autor: "Sistema", texto, data: new Date().toISOString(),
     ...eventFields(session),
     ...(category ? { categoria: category } : {}) });
+  const orderCreatedComment = () => ({
+    tipo: "sistema", autor: "Sistema", texto: "Pedido criado. Acompanhe as atualizações deste pedido nesta caixa de notificações.",
+    data: new Date().toISOString(), notificationId: crypto.randomUUID()
+  });
   const formatDate = (date) => /^\d{4}-\d{2}-\d{2}$/.test(date || "") ? date.split("-").reverse().join("/") : "não informado";
   const deadlineComment = (previous, next, session) =>
     systemComment(`Prazo de entrega alterado de ${formatDate(previous)} para ${formatDate(next)} por ${actor(session)}.`, session,
@@ -444,7 +448,9 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       );
       const record = {
         id: `PED-${String(counter.value).padStart(6, "0")}`, ...order.fields, ...binding, status: "pendente",
-        comentarios: makeComments(order.comments, req.session), notificationFollowers: [req.session.username],
+        comentarios: [...makeComments(order.comments, req.session),
+          ...(req.session.role === "solicitador" ? [orderCreatedComment()] : [])],
+        notificationFollowers: [req.session.username],
         notificationFollowStarts: { [followKey(req.session.username)]: 0 }, versao: 1
       };
       const { code, codes } = documentFields(record);
@@ -504,7 +510,9 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         data: first.data, data_entrega: first.data_entrega, descricao: first.descricao, fornecedor: "", codigo_fornecedor: "",
         tipo_documento: first.tipo_documento, AF: "", deliveryLocationId: first.deliveryLocationId,
         departmentId: first.departmentId, departmentName: first.departmentName, tenderName: first.tenderName,
-        ...recalculateOrder(itens), status: "pendente", comentarios: [], notificationFollowers: [req.session.username],
+        ...recalculateOrder(itens), status: "pendente",
+        comentarios: req.session.role === "solicitador" ? [orderCreatedComment()] : [],
+        notificationFollowers: [req.session.username],
         notificationFollowStarts: { [followKey(req.session.username)]: 0 }, versao: 1
       };
       await orders.insertOne(parent, { session });
@@ -669,8 +677,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     const changes = new Map();
     for (const item of itens) {
       if (!item || !Number.isSafeInteger(item.codigo) || changes.has(item.codigo) ||
-          typeof item.quantidade_entregue !== "number" || !Number.isFinite(item.quantidade_entregue)) {
-        throw fail(400, "Informe itens distintos e quantidades entregues válidas.");
+          !Number.isSafeInteger(item.quantidade_entregue)) {
+        throw fail(400, "Informe itens distintos e quantidades entregues inteiras.");
       }
       changes.set(item.codigo, item.quantidade_entregue);
     }
@@ -734,8 +742,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     }
     const remaining = item.quantidade - item.quantidade_entregue - (item.quantidade_cancelada || 0);
     const amount = tipo === "total" ? Number(remaining.toFixed(3)) : quantidade;
+    if (!Number.isSafeInteger(amount)) throw fail(400, "A quantidade a cancelar deve ser inteira. Regularize o saldo do item se necessário.");
     if (!Number.isFinite(remaining) || typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0 ||
-        Math.abs(amount * 1000 - Math.round(amount * 1000)) > 1e-6 ||
         Math.abs(remaining * 1000 - Math.round(remaining * 1000)) > 1e-6 ||
         amount > remaining + 1e-9 || (tipo === "parcial" && amount >= remaining - 1e-9)) {
       throw fail(400, "Informe uma quantidade válida não entregue; para cancelar todo o saldo, selecione cancelamento total.");

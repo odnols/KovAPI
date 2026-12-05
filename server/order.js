@@ -65,10 +65,11 @@ function validateOrder(input) {
   const itens = input.itens.map((item, index) => {
     if (!item || typeof item !== "object") throw new Error("Item inválido.");
     const { quantidade, quantidade_entregue, valor_unitario } = item;
-    if (![quantidade, quantidade_entregue, valor_unitario].every((n) => typeof n === "number" && Number.isFinite(n)) ||
+    if (!Number.isSafeInteger(quantidade) || !Number.isSafeInteger(quantidade_entregue) ||
+      typeof valor_unitario !== "number" || !Number.isFinite(valor_unitario) ||
       quantidade <= 0 || quantidade > 1e9 || quantidade_entregue < 0 || quantidade_entregue > quantidade ||
       valor_unitario < 0 || valor_unitario > 1e9) {
-      throw new Error("Verifique as quantidades e os valores dos itens.");
+      throw new Error("Informe quantidades inteiras válidas e verifique os valores dos itens.");
     }
     const valor_total = round(quantidade * valor_unitario);
     const valor_entregue = round(quantidade_entregue * valor_unitario);

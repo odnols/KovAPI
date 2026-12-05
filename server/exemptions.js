@@ -66,9 +66,9 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
         };
         const lot = optionalItemText(raw.lote);
         const number = optionalItemText(raw.numero);
-        if (item.quantidade_entregue !== 0 || Math.abs(item.quantidade * 1000 - Math.round(item.quantidade * 1000)) > 1e-6 ||
+        if (item.quantidade_entregue !== 0 ||
             Math.abs(item.valor_unitario * 100 - Math.round(item.valor_unitario * 100)) > 1e-6) {
-          throw fail(400, "Informe quantidades com até três casas e preços com até duas casas decimais.");
+          throw fail(400, "A quantidade entregue deve ser zero e os preços devem ter até duas casas decimais.");
         }
         Object.assign(item, { catalogItemId: catalogItem.id, descricao: catalogItem.name, unidade: catalogItem.unit,
           ...(lot === undefined ? {} : { lote: lot }), ...(number === undefined ? {} : { numero: number }) });

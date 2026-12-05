@@ -180,6 +180,23 @@ const validOrder = {
   novos_comentarios: []
 };
 
+test("licitações exigem quantidades inteiras e mantêm o saldo histórico fracionário", async (t) => {
+  const { request, records, token } = await setup(t);
+  const buyer = token("2");
+  const item = { itemId: "item", lot: 1, number: 1, winnerMode: "item", supplierId: "supplier", brand: "Marca",
+    price: 3.5, total: 10, allocations: [{ departmentId: departmentC, limit: 5 }] };
+  const create = (entry) => request("/api/tenders", { method: "POST", token: buyer,
+    body: { name: "Nova licitação", expiresOn: "2099-12-31", limitsByDepartment: true, items: [entry] } });
+  assert.equal((await create({ ...item, total: 10.5 })).status, 400);
+  assert.equal((await create({ ...item, allocations: [{ departmentId: departmentC, limit: 2.5 }] })).status, 400);
+  assert.equal((await create(item)).status, 201);
+  records.orders.push({ id: "historico", tenderId: "tender", departmentId: departmentC,
+    itens: [{ tenderItemId: "item", quantidade: 1.5, quantidade_devolvida: 0.5 }] });
+  const response = await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: buyer });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json())[0].available, 999999);
+});
+
 test("exclusão de pedido exige comprador, versão atual e pedido pendente sem entregas ou notas", async (t) => {
   const { request, records, token } = await setup(t);
   const order = { id: "PED-EXCLUIR", versao: 1, status: "pendente", tenderId: "tender", departmentId: departmentC,
@@ -281,9 +298,14 @@ test("importa pregão a partir de planilha revisada e rejeita dados inseguros", 
   assert.equal((await request("/api/imports", { method: "POST", token: token("2"), body: {
     type: "pregoes", ...preview, expiresOn: "2099-12-31", items: [{ ...preview.items[0], brand: "  " }]
   } })).status, 400);
-  const confirmed = await request("/api/imports", { method: "POST", token: token("2"), body: { type: "pregoes", ...preview, expiresOn: "2099-12-31" } });
+  assert.equal((await request("/api/imports", { method: "POST", token: token("2"), body: {
+    type: "pregoes", ...preview, expiresOn: "2099-12-31"
+  } })).status, 400);
+  const confirmed = await request("/api/imports", { method: "POST", token: token("2"), body: {
+    type: "pregoes", ...preview, expiresOn: "2099-12-31", items: [{ ...preview.items[0], quantity: 10 }]
+  } });
   assert.equal(confirmed.status, 201);
-  assert.equal(records.tenders.at(-1).items[0].total, 10500);
+  assert.equal(records.tenders.at(-1).items[0].total, 10000);
   assert.equal(records.tenders.at(-1).items[0].brand, "Marca A");
   assert.equal(records.tenders.at(-1).name, "Pregão exemplo");
   assert.equal(records.tenders.at(-1).number, "010/2026");
@@ -577,7 +599,7 @@ test("uso geral compartilha o saldo anterior e protege a troca para limites por 
   const saved = await created.json();
   assert.equal(await availability(departmentC, requester), 0);
   assert.equal((await request("/api/orders", { method: "POST", token: requester, body: {
-    ...order, departmentId: departmentC, itens: [{ ...order.itens[0], quantidade: 0.001 }]
+    ...order, departmentId: departmentC, itens: [{ ...order.itens[0], quantidade: 1 }]
   } })).status, 409);
   assert.equal((await request(`/api/orders/${saved.id}`, { method: "PUT", token: buyer, body: {
     ...order, versao: 1, itens: [{ ...order.itens[0], quantidade: 3 }]
@@ -637,6 +659,12 @@ test("notificações respeitam participação, acesso, autor e leitura individua
     body: { ...validOrder, AF: "", novos_comentarios: ["Comentário anterior à liberação"] } })).json();
   const id = created.id;
   assert.equal((await (await request("/api/notifications", { token: token("2") })).json()).unread, 0);
+  const initialNotifications = await (await request("/api/notifications", { token: token("1") })).json();
+  assert.equal(initialNotifications.unread, 1);
+  assert.equal(initialNotifications.events[0].orderId, id);
+  assert.match(initialNotifications.events[0].text, /Pedido criado/);
+  assert.equal((await request(`/api/orders/${id}/notifications/${initialNotifications.events[0].id}/read`,
+    { method: "POST", token: token("1") })).status, 204);
   const status = await request(`/api/orders/${id}/status`, { method: "PATCH", token: token("2"),
     body: { status: "em aberto", versao: 1, tipo_documento: "AF", AF: "22" } });
   assert.equal(status.status, 200);
@@ -649,7 +677,7 @@ test("notificações respeitam participação, acesso, autor e leitura individua
   const eventId = creatorNotifications.events[0].id;
   assert.equal((await request(`/api/orders/${id}/notifications/${eventId}/read`, { method: "POST", token: token("1") })).status, 204);
   assert.equal((await request(`/api/orders/${id}/notifications/${eventId}/read`, { method: "POST", token: token("1") })).status, 204);
-  assert.equal(records.notificationReads.length, 1);
+  assert.equal(records.notificationReads.length, 2);
   assert.equal((await (await request("/api/notifications", { token: token("1") })).json()).unread, 0);
   assert.equal((await (await request("/api/notifications", { token: token("3") })).json()).unread, 1);
   assert.equal((await request(`/api/orders/${id}/notifications/${eventId}/read`, { method: "POST", token: token("2") })).status, 404);
@@ -679,12 +707,12 @@ test("notificações mantêm contagem completa e não permitem acompanhar pedido
     notificationId: crypto.randomUUID(), notificationActor: "bia", texto: `Evento ${index}`, data: new Date().toISOString()
   });
   const result = await (await request("/api/notifications", { token: token("1") })).json();
-  assert.equal(result.unread, 101);
+  assert.equal(result.unread, 102);
   assert.equal(result.events.length, 100);
   assert.equal((await request(`/api/orders/${pending.id}/notifications/${result.events[0].id}/read`, { method: "POST", token: token("3") })).status, 404);
   assert.equal((await request(`/api/orders/${pending.id}/notifications/${result.events[0].id}/read`, { method: "POST", token: token("1") })).status, 204);
   const next = await (await request("/api/notifications", { token: token("1") })).json();
-  assert.equal(next.unread, 100);
+  assert.equal(next.unread, 101);
   assert.equal(next.events.filter((entry) => !entry.read).length, 100);
 });
 
@@ -723,6 +751,10 @@ test("pedidos de pregão exigem quantidades inteiras e agrupam itens por fornece
   assert.deepEqual(created.subPedidosDetalhes.map((child) => [child.fornecedor, child.itens[0].quantidade]), [
     ["Loja", 2], ["Outro fornecedor", 3]
   ]);
+  const notifications = (await (await request("/api/notifications", { token: token("1") })).json()).events;
+  assert.equal(notifications.filter((entry) => entry.orderId === created.id).length, 1);
+  assert.match(notifications.find((entry) => entry.orderId === created.id).text, /Pedido criado/);
+  assert.equal(notifications.some((entry) => created.subPedidosDetalhes.some((child) => child.id === entry.orderId)), false);
 });
 
 test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isoladas", async (t) => {
@@ -1194,6 +1226,12 @@ test("API valida e recalcula os valores enviados", async (t) => {
   assert.equal(order.valor_aberto, 9);
   const invalid = { ...validOrder, itens: [{ ...validOrder.itens[0], quantidade_entregue: 6 }] };
   assert.equal((await request("/api/orders", { method: "POST", token: token("1"), body: invalid })).status, 400);
+  for (const change of [{ quantidade: 2.5 }, { quantidade_entregue: 1.5 }]) {
+    const body = { ...validOrder, itens: [{ ...validOrder.itens[0], ...change }] };
+    const rejected = await request("/api/orders", { method: "POST", token: token("1"), body });
+    assert.equal(rejected.status, 400);
+    assert.match((await rejected.json()).error, /quantidades inteiras/i);
+  }
   assert.equal((await request("/api/orders", { method: "POST", token: token("1"), body: { ...validOrder, data: "2026-02-30" } })).status, 400);
 });
 
@@ -1267,7 +1305,7 @@ test("representante atualiza entregas somente do seu pedido aberto e registra ev
   assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: payload })).status, 409);
   assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: requester, body: payload })).status, 403);
   assert.equal((await request(`${path}/status`, { method: "PATCH", token: buyer, body: { status: "em aberto", versao: 1, AF: "777" } })).status, 200);
-  for (const itens of [[{ codigo: 1, quantidade_entregue: 6 }], [{ codigo: 2, quantidade_entregue: 1 }],
+  for (const itens of [[{ codigo: 1, quantidade_entregue: 6 }], [{ codigo: 1, quantidade_entregue: 2.5 }], [{ codigo: 2, quantidade_entregue: 1 }],
     [{ codigo: 1, quantidade_entregue: 2 }, { codigo: 1, quantidade_entregue: 3 }]]) {
     assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: { versao: 2, itens } })).status, 400);
   }
@@ -1309,7 +1347,7 @@ test("cancelamentos aprovados alteram entrega e devolvem saldo somente quando o 
   assert.equal(await availability(), 5);
   assert.equal((await request(`${path}/cancellations`, { method: "POST", token: supplier, body: { versao: 1, codigo: 1, tipo: "total" } })).status, 409);
   assert.equal((await request(`${path}/status`, { method: "PATCH", token: buyer, body: { status: "em aberto", versao: 1, AF: "900" } })).status, 200);
-  for (const amount of [0, 3, 5, 0.0001]) {
+  for (const amount of [0, 3, 5, 0.0001, 1.5]) {
     assert.equal((await request(`${path}/cancellations`, { method: "POST", token: supplier,
       body: { versao: 2, codigo: 1, tipo: "parcial", quantidade: amount } })).status, 400);
   }
@@ -1429,33 +1467,34 @@ test("comentários identificam autor e eventos refletem alterações reais", asy
   const supplier = token("3"), requester = token("1"), buyer = token("2");
   const created = await (await request("/api/orders", { method: "POST", token: requester, body: { ...validOrder, novos_comentarios: ["Inicial"] } })).json();
   assert.deepEqual([created.comentarios[0].autor, created.comentarios[0].autor_nome, created.comentarios[0].autor_tipo], ["ana", "Ana Exemplo", "solicitador"]);
+  assert.match(created.comentarios.at(-1).texto, /Pedido criado/);
   const edited = await (await request(`/api/orders/${created.id}`, { method: "PUT", token: buyer,
     body: { ...validOrder, data_entrega: "2027-01-03", versao: 1, novos_comentarios: ["Revisado"] } })).json();
-  assert.deepEqual([edited.comentarios[1].autor, edited.comentarios[1].autor_tipo], ["bia", "comprador"]);
-  assert.match(edited.comentarios[2].texto, /14\/12\/2026.*03\/01\/2027.*bia/);
-  assert.equal(edited.comentarios[2].tipo, "sistema");
+  assert.deepEqual([edited.comentarios[2].autor, edited.comentarios[2].autor_tipo], ["bia", "comprador"]);
+  assert.match(edited.comentarios[3].texto, /14\/12\/2026.*03\/01\/2027.*bia/);
+  assert.equal(edited.comentarios[3].tipo, "sistema");
   const opened = await (await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "em aberto", versao: 2 } })).json();
-  assert.match(opened.comentarios[3].texto, /liberado.*bia/);
+  assert.match(opened.comentarios[4].texto, /liberado.*bia/);
   const unchanged = await (await request(`/api/orders/${created.id}/deadline`, { method: "PATCH", token: supplier,
     body: { data_entrega: "2027-01-03", versao: 3 } })).json();
-  assert.equal(unchanged.comentarios.length, 4);
+  assert.equal(unchanged.comentarios.length, 5);
   const deadline = await (await request(`/api/orders/${created.id}/deadline`, { method: "PATCH", token: supplier,
     body: { data_entrega: "2027-01-04", versao: 4 } })).json();
-  assert.match(deadline.comentarios[4].texto, /03\/01\/2027.*04\/01\/2027.*Loja Exemplo/);
-  assert.equal(deadline.comentarios[4].categoria, "fornecedor");
+  assert.match(deadline.comentarios[5].texto, /03\/01\/2027.*04\/01\/2027.*Loja Exemplo/);
+  assert.equal(deadline.comentarios[5].categoria, "fornecedor");
   const concluded = await (await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "concluido", versao: 5 } })).json();
-  assert.match(concluded.comentarios[5].texto, /concluído.*bia/);
+  assert.match(concluded.comentarios[6].texto, /concluído.*bia/);
   const repeated = await (await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "concluido", versao: 6 } })).json();
-  assert.equal(repeated.comentarios.length, 6);
+  assert.equal(repeated.comentarios.length, 7);
   assert.equal((await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "em aberto", versao: 6 } })).status, 409);
-  assert.equal(records.orders.find((order) => order.id === created.id).comentarios.length, 6);
+  assert.equal(records.orders.find((order) => order.id === created.id).comentarios.length, 7);
   const reopened = await (await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "em aberto", versao: 7 } })).json();
-  assert.match(reopened.comentarios[6].texto, /reaberto/);
+  assert.match(reopened.comentarios[7].texto, /reaberto/);
 });
 
 test("login usa senhas verificadas e sessão autenticada", async (t) => {

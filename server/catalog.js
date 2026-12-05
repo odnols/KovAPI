@@ -4,13 +4,19 @@ const crypto = require("node:crypto");
 const { fail, transaction, reserveDepartments, validateDepartmentIds } = require("./departments");
 const { expirationDate, isExpirationDate, today } = require("./tender-date");
 
-const quantity = (value, allowZero = false) => {
+const storedQuantity = (value, allowZero = false) => {
   const scaled = value * 1000;
   if (typeof value !== "number" || !Number.isFinite(value) || value > 1e9 ||
       value < (allowZero ? 0 : 0.001) || Math.abs(scaled - Math.round(scaled)) > 1e-6) {
     throw fail(400, "Informe quantidades válidas com até três casas decimais.");
   }
   return Math.round(scaled);
+};
+const quantity = (value, allowZero = false) => {
+  if (!Number.isSafeInteger(value) || value > 1e9 || value < (allowZero ? 0 : 1)) {
+    throw fail(400, "Informe quantidades inteiras válidas.");
+  }
+  return value * 1000;
 };
 const name = (value, max = 120) => {
   if (typeof value !== "string" || value.trim().length < 2 || value.trim().length > max) {
@@ -48,8 +54,8 @@ function catalog(db) {
       for (const item of order.itens) {
         const itemId = item.tenderItemId || item.catalogItemId;
         const key = `${order.departmentId}:${itemId}`;
-        const returned = item.quantidade_devolvida === undefined ? 0 : quantity(item.quantidade_devolvida, true);
-        const amount = quantity(item.quantidade) - returned;
+        const returned = item.quantidade_devolvida === undefined ? 0 : storedQuantity(item.quantidade_devolvida, true);
+        const amount = storedQuantity(item.quantidade) - returned;
         if (amount < 0) throw fail(409, "O saldo de um pedido precisa ser regularizado.");
         if (amount) {
           byDepartment.set(key, (byDepartment.get(key) || 0) + amount);
@@ -227,7 +233,7 @@ function catalog(db) {
       if (fields.itens[index].valor_unitario !== entry.price) throw fail(400, "O preço do pedido deve ser igual ao preço da licitação.");
       fields.fornecedor = entry.supplierName;
       const old = previous?.itens.find((candidate) => (candidate.tenderItemId || candidate.catalogItemId) === itemId);
-      const returned = old?.quantidade_devolvida === undefined ? 0 : quantity(old.quantidade_devolvida, true);
+      const returned = old?.quantidade_devolvida === undefined ? 0 : storedQuantity(old.quantidade_devolvida, true);
       const amount = quantity(fields.itens[index].quantidade) - returned;
       if (amount < 0) throw fail(400, "A quantidade não pode ser menor que o saldo já devolvido.");
       const limited = tender.limitsByDepartment === true;
