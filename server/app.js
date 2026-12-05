@@ -470,6 +470,14 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     const codes = [...new Set([...previous, ...(current.identificado && current.codigo_documento ? [current.codigo_documento] : []), ...(code ? [code] : [])])];
     return { code, codes };
   };
+  const generateShareCode = async (session) => {
+    let code;
+    do {
+      const hash = crypto.createHash("sha256").update(crypto.randomBytes(16)).digest("hex");
+      code = hash.substring(0, 8).toUpperCase();
+    } while (await orders.findOne({ codigo_compartilhamento: code }, { session }));
+    return code;
+  };
   app.post("/api/orders", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
     let order;
     try { order = validateOrder(req.body); } catch (error) { return res.status(400).json({ error: error.message }); }
@@ -681,6 +689,9 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         update.$push = { comentarios: systemComment(event, req.session) };
         if (current.status === "pendente" && status === "em aberto") {
           update.$set.notificationReleaseEventId = update.$push.comentarios.notificationId;
+          if (!current.codigo_compartilhamento) {
+            update.$set.codigo_compartilhamento = await generateShareCode(session);
+          }
         }
         Object.assign(update, participationUpdate(req.session));
         if (current.tenderId && (status === "indeferido" || current.status === "indeferido")) {

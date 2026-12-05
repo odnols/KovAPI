@@ -58,6 +58,8 @@ function validateOrder(input) {
   };
   const codigo = text(input.codigo_fornecedor, 16);
   if (!/^[0-9a-f]{16}$/.test(codigo)) throw new Error("Código de fornecedor inválido.");
+  const cnpjCpf = typeof input.cnpj_fornecedor === "string" ? input.cnpj_fornecedor.trim() : "";
+  if (cnpjCpf && !/^[0-9]{11,14}$/.test(cnpjCpf)) throw new Error("CNPJ ou CPF do fornecedor inválido.");
   if (!Array.isArray(input.itens) || !input.itens.length || input.itens.length > 500) {
     throw new Error("Informe entre 1 e 500 itens.");
   }
@@ -91,7 +93,7 @@ function validateOrder(input) {
   return {
     fields: {
       data: date(input.data), data_entrega: date(input.data_entrega), descricao: text(input.descricao, 180),
-      fornecedor: text(input.fornecedor, 180), codigo_fornecedor: codigo, AF: numeroDocumento, tipo_documento: tipoDocumento,
+      fornecedor: text(input.fornecedor, 180), codigo_fornecedor: codigo, cnpj_fornecedor: cnpjCpf, AF: numeroDocumento, tipo_documento: tipoDocumento,
       deliveryLocationId, itens, total, valor_entregue, valor_aberto: round(total - valor_entregue)
     },
     comments: novos.map((comment) => text(comment, 2000))
