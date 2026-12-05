@@ -316,6 +316,13 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
     assert.equal((await request(`/api/orders/${saved.id}`, buyer, "PUT", change)).status, 200);
     availability = await (await request(`/api/tenders/${tender.id}/availability?departmentId=${departments[0]}`, requester)).json();
     assert.equal(availability[0].available, 6);
+    assert.equal((await request(`/api/orders/${saved.id}/status`, buyer, "PATCH", { status: "em aberto", versao: 4 })).status, 200);
+    assert.equal((await request(`/api/orders/${saved.id}/status`, buyer, "PATCH", { status: "indeferido", versao: 5 })).status, 200);
+    availability = await (await request(`/api/tenders/${tender.id}/availability?departmentId=${departments[0]}`, requester)).json();
+    assert.equal(availability[0].available, 16);
+    assert.equal((await request(`/api/orders/${saved.id}/status`, buyer, "PATCH", { status: "em aberto", versao: 6 })).status, 200);
+    availability = await (await request(`/api/tenders/${tender.id}/availability?departmentId=${departments[0]}`, requester)).json();
+    assert.equal(availability[0].available, 6);
     assert.equal((await request("/api/orders", other, "POST", { ...order, departmentId: departments[1],
       itens: [{ ...order.itens[0], quantidade: 10 }] })).status, 201);
     const generalResponse = await request("/api/tenders", buyer, "POST", {

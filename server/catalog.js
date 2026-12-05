@@ -55,7 +55,10 @@ function catalog(db) {
         const itemId = item.tenderItemId || item.catalogItemId;
         const key = `${order.departmentId}:${itemId}`;
         const returned = item.quantidade_devolvida === undefined ? 0 : storedQuantity(item.quantidade_devolvida, true);
-        const amount = storedQuantity(item.quantidade) - returned;
+        const amount = order.status === "indeferido"
+          ? (item.quantidade_entregue === undefined ? 0 : storedQuantity(item.quantidade_entregue, true)) +
+            (item.quantidade_cancelada === undefined ? 0 : storedQuantity(item.quantidade_cancelada, true)) - returned
+          : storedQuantity(item.quantidade) - returned;
         if (amount < 0) throw fail(409, "O saldo de um pedido precisa ser regularizado.");
         if (amount) {
           byDepartment.set(key, (byDepartment.get(key) || 0) + amount);
@@ -198,7 +201,7 @@ function catalog(db) {
       allocations: entry.allocations.map((allocation) => ({ ...allocation, limit: allocation.limit / 1000 }))
     }))
   });
-  const validateOrder = async (fields, raw, user, session, previous) => {
+  const validateOrder = async (fields, raw, user, session, previous, reserve = !previous || previous.status !== "indeferido") => {
     const tenderId = previous ? previous.tenderId : raw.tenderId;
     const departmentId = previous ? previous.departmentId : raw.departmentId;
     if (previous && (raw.tenderId !== tenderId || raw.departmentId !== departmentId)) {
@@ -238,7 +241,7 @@ function catalog(db) {
       if (amount < 0) throw fail(400, "A quantidade não pode ser menor que o saldo já devolvido.");
       const limited = tender.limitsByDepartment === true;
       const consumed = limited ? used.byDepartment.get(`${departmentId}:${itemId}`) || 0 : used.byItem.get(itemId) || 0;
-      if (consumed + amount > (limited ? allocation.limit : entry.total)) {
+      if (reserve && consumed + amount > (limited ? allocation.limit : entry.total)) {
         throw fail(409, `A quantidade solicitada para ${entry.description} excede ${limited ? "o saldo do departamento" : "o saldo geral da licitação"}.`);
       }
       Object.assign(fields.itens[index], { tenderItemId: itemId, catalogItemId: entry.itemId, descricao: entry.description, unidade: entry.unit });

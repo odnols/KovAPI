@@ -32,6 +32,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   const orders = db.collection("orders");
   const orderProjection = { _id: 0, notificationFollowers: 0, notificationMuted: 0, notificationFollowStarts: 0, notificationMuteStarts: 0 };
   const users = db.collection("users");
+  const creatorLabel = (user) => ["comprador", "administrador"].includes(user.role)
+    ? "🤖 Sistema" : user.displayName || user.username;
   const sessions = db.collection("sessions");
   const departments = db.collection("departments");
   mountPasswordReset(app, db, wrap, options.passwordResetMailer === undefined ? createResetMailer() : options.passwordResetMailer);
@@ -381,11 +383,38 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         ? { status: released, codigo_publico: code }
         : { status: released, codigo_fornecedor: code, codigo_publico: { $exists: false } };
       projection = { _id: 0, comentarios: 0, cancelamentos: 0, notificationFollowers: 0, notificationMuted: 0,
-        notificationFollowStarts: 0, notificationMuteStarts: 0 };
+        notificationFollowStarts: 0, notificationMuteStarts: 0, creatorName: 0 };
     } else {
       filter = orderAccess(req.session);
     }
     const result = await orders.find(filter, { projection }).sort({ id: -1 }).toArray();
+    const creatorByOrder = new Map();
+    const departmentById = new Map();
+    if (req.session && !req.query.code && result.length) {
+      const missingCreatorIds = result.filter((order) => !order.creatorName).map((order) => order.id);
+      if (missingCreatorIds.length) {
+        const records = await orders.find({ id: { $in: missingCreatorIds } }, {
+          projection: { _id: 0, id: 1, notificationFollowers: 1 }
+        }).toArray();
+        const usernames = [...new Set(records.map((order) => order.notificationFollowers?.[0]).filter(Boolean))];
+        const creators = usernames.length ? await users.find({ username: { $in: usernames } }, {
+          projection: { _id: 0, username: 1, displayName: 1, role: 1 }
+        }).toArray() : [];
+        const names = new Map(creators.map((creator) => [creator.username, creatorLabel(creator)]));
+        records.forEach((order) => {
+          const creatorName = names.get(order.notificationFollowers?.[0]);
+          if (creatorName) creatorByOrder.set(order.id, creatorName);
+        });
+      }
+      const missingDepartmentIds = [...new Set(result.filter((order) => !order.departmentName && order.departmentId)
+        .map((order) => order.departmentId))];
+      if (missingDepartmentIds.length) {
+        const records = await departments.find({ id: { $in: missingDepartmentIds } }, {
+          projection: { _id: 0, id: 1, name: 1 }
+        }).toArray();
+        records.forEach((department) => departmentById.set(department.id, department.name));
+      }
+    }
     const ids = [...new Set(result.map((order) => order.deliveryLocationId).filter(Boolean))];
     const locations = ids.length ? await db.collection("deliveryLocations").find({ id: { $in: ids } }, {
       projection: { _id: 0, id: 1, name: 1, description: 1 }
@@ -397,14 +426,18 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     }).sort({ id: 1 }).toArray() : [];
     const summaryOf = (parentId) => children.filter((child) => child.pedidoPaiId === parentId);
     const groupStatus = (list) => !list.length || list.every((child) => child.status === "pendente") ? "pendente"
-      : list.every((child) => child.status === "concluido") ? "concluido" : "em aberto";
+      : list.every((child) => child.status === "indeferido") ? "indeferido"
+        : list.every((child) => child.status === "concluido") ? "concluido" : "em aberto";
     res.json(result.map((order) => {
       const location = byId.get(order.deliveryLocationId);
       const list = order.pedidoPai ? summaryOf(order.id) : [];
       const sum = (field) => Number(list.reduce((total, child) => total + (child[field] || 0), 0).toFixed(2));
+      const creatorName = order.creatorName || creatorByOrder.get(order.id);
+      const departmentName = order.departmentName || departmentById.get(order.departmentId);
       const extra = order.pedidoPai ? { subPedidosDetalhes: list, status: groupStatus(list),
         ...(list.length ? { total: sum("total"), valor_entregue: sum("valor_entregue"), valor_aberto: sum("valor_aberto") } : {}) } : {};
-      return { ...order, ...extra, deliveryLocation: location ? { name: location.name, description: location.description } : null };
+      return { ...order, ...(creatorName ? { creatorName } : {}), ...(departmentName ? { departmentName } : {}),
+        ...extra, deliveryLocation: location ? { name: location.name, description: location.description } : null };
     }));
   }));
   const makeComments = (comments, session) => comments.map((texto) => ({
@@ -448,6 +481,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       );
       const record = {
         id: `PED-${String(counter.value).padStart(6, "0")}`, ...order.fields, ...binding, status: "pendente",
+        creatorName: creatorLabel(req.session),
         comentarios: [...makeComments(order.comments, req.session),
           ...(req.session.role === "solicitador" ? [orderCreatedComment()] : [])],
         notificationFollowers: [req.session.username],
@@ -498,6 +532,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         const binding = await catalogs.validateOrder(validated.fields, { ...body, itens: group.itens }, req.session, session);
         children.push({
           id: await nextId(), ...validated.fields, ...binding, status: "pendente", pedidoPaiId: parentId,
+          creatorName: creatorLabel(req.session),
           comentarios: makeComments(validated.comments, req.session), notificationFollowers: [req.session.username],
           notificationFollowStarts: { [followKey(req.session.username)]: 0 }, versao: 1
         });
@@ -511,6 +546,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         tipo_documento: first.tipo_documento, AF: "", deliveryLocationId: first.deliveryLocationId,
         departmentId: first.departmentId, departmentName: first.departmentName, tenderName: first.tenderName,
         ...recalculateOrder(itens), status: "pendente",
+        creatorName: creatorLabel(req.session),
         comentarios: req.session.role === "solicitador" ? [orderCreatedComment()] : [],
         notificationFollowers: [req.session.username],
         notificationFollowStarts: { [followKey(req.session.username)]: 0 }, versao: 1
@@ -608,34 +644,55 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   }));
   app.patch("/api/orders/:id/status", authenticate, allow("comprador"), wrap(async (req, res) => {
     const { status, versao } = req.body || {};
-    if (!["em aberto", "concluido"].includes(status) || !Number.isSafeInteger(versao) || versao < 1) {
+    if (!["em aberto", "concluido", "indeferido"].includes(status) || !Number.isSafeInteger(versao) || versao < 1) {
       return res.status(400).json({ error: "Status ou versão inválidos." });
     }
     const filter = { id: req.params.id, versao };
-    const current = await orders.findOne(filter);
-    if (!current) return res.status(409).json({ error: "Pedido alterado ou removido. Atualize a lista e tente novamente." });
-    if (current.origem === "dispensa") return res.status(400).json({ error: "A dispensa deve ser avaliada nos seus detalhes." });
-    if (current.pedidoPai) return res.status(400).json({ error: "Altere o status dos sub-pedidos individualmente." });
-    const update = { $set: { status }, $inc: { versao: 1 } };
-    if (current.status !== status) {
-      if (current.status === "pendente" && status !== "em aberto") {
-        return res.status(400).json({ error: "Libere o pedido como em aberto antes de concluí-lo." });
+    const updated = await writeOrder(() => transaction(db, async (session) => {
+      const current = await orders.findOne(filter, { session });
+      if (!current) return null;
+      if (current.origem === "dispensa") throw fail(400, "A dispensa deve ser avaliada nos seus detalhes.");
+      if (current.pedidoPai) throw fail(400, "Altere o status dos sub-pedidos individualmente.");
+      const update = { $set: { status }, $inc: { versao: 1 } };
+      if (current.status !== status) {
+        if (current.status === "pendente" && !["em aberto", "indeferido"].includes(status)) {
+          throw fail(400, "Libere o pedido como em aberto antes de concluí-lo.");
+        }
+        if (current.status === "indeferido" && status === "concluido") {
+          throw fail(400, "Reabra o pedido antes de concluí-lo.");
+        }
+        if (status === "indeferido" && !["pendente", "em aberto"].includes(current.status)) {
+          throw fail(400, "Somente pedidos pendentes ou em aberto podem ser indeferidos.");
+        }
+        if (status !== "indeferido") {
+          const tipo = req.body.tipo_documento === undefined ? current.tipo_documento : req.body.tipo_documento;
+          const numero = req.body.AF === undefined ? current.AF : req.body.AF;
+          if (!["AF", "OS"].includes(tipo) || typeof numero !== "string" || !/^\d{1,80}$/.test(numero.trim())) {
+            throw fail(400, "Informe o tipo e o número da AF ou OS, usando apenas dígitos.");
+          }
+          let document;
+          try { document = documentFields({ tipo_documento: tipo, AF: numero.trim(), data: current.data }, current); }
+          catch (error) { throw fail(400, error.message); }
+          Object.assign(update.$set, { tipo_documento: tipo, AF: numero.trim(), identificado: true, codigo_documento: document.code, codigos_documento: document.codes });
+        }
+        const event = status === "indeferido"
+          ? `Pedido indeferido por ${actor(req.session)}${current.tenderId ? "; saldo do pregão liberado." : "."}`
+          : `Pedido ${status === "concluido" ? "concluído" : current.status === "pendente" ? "liberado" : "reaberto"} por ${actor(req.session)}.`;
+        update.$push = { comentarios: systemComment(event, req.session) };
+        if (current.status === "pendente" && status === "em aberto") {
+          update.$set.notificationReleaseEventId = update.$push.comentarios.notificationId;
+        }
+        Object.assign(update, participationUpdate(req.session));
+        if (current.tenderId && (status === "indeferido" || current.status === "indeferido")) {
+          if (status === "em aberto") {
+            await catalogs.validateOrder(current, current, req.session, session, current, true);
+          } else {
+            await catalogs.lock(current.tenderId, session);
+          }
+        }
       }
-      const tipo = req.body.tipo_documento === undefined ? current.tipo_documento : req.body.tipo_documento;
-      const numero = req.body.AF === undefined ? current.AF : req.body.AF;
-      if (!["AF", "OS"].includes(tipo) || typeof numero !== "string" || !/^\d{1,80}$/.test(numero.trim())) {
-        return res.status(400).json({ error: "Informe o tipo e o número da AF ou OS, usando apenas dígitos." });
-      }
-      let document;
-      try { document = documentFields({ tipo_documento: tipo, AF: numero.trim(), data: current.data }, current); }
-      catch (error) { return res.status(400).json({ error: error.message }); }
-      Object.assign(update.$set, { tipo_documento: tipo, AF: numero.trim(), identificado: true, codigo_documento: document.code, codigos_documento: document.codes });
-      const event = status === "concluido" ? "concluído" : current.status === "pendente" ? "liberado" : "reaberto";
-      update.$push = { comentarios: systemComment(`Pedido ${event} por ${actor(req.session)}.`, req.session) };
-      if (current.status === "pendente") update.$set.notificationReleaseEventId = update.$push.comentarios.notificationId;
-      Object.assign(update, participationUpdate(req.session));
-    }
-    const updated = await writeOrder(() => orders.findOneAndUpdate(filter, update, { returnDocument: "after", projection: orderProjection }));
+      return orders.findOneAndUpdate(filter, update, { returnDocument: "after", projection: orderProjection, session });
+    }));
     if (!updated) return res.status(409).json({ error: "Pedido alterado ou removido. Atualize a lista e tente novamente." });
     res.json(updated);
   }));

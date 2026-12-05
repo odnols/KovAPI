@@ -197,6 +197,49 @@ test("licitações exigem quantidades inteiras e mantêm o saldo histórico frac
   assert.equal((await response.json())[0].available, 999999);
 });
 
+test("indeferir pedido libera saldo do pregão e reabertura reserva novamente", async (t) => {
+  const { request, records, token } = await setup(t);
+  const buyer = token("2");
+  records.tenders[0].items[0].total = 5000;
+  records.tenders[0].items[0].allocations[0].limit = 5000;
+  const order = {
+    id: "PED-INDEFERIDO", versao: 1, status: "pendente", tenderId: "tender", departmentId: departmentC,
+    codigo_fornecedor: "a".repeat(16), data: "2026-12-03", tipo_documento: "AF", AF: "987",
+    itens: [{ codigo: 1, tenderItemId: "item", catalogItemId: "item", quantidade: 5, quantidade_entregue: 0, valor_unitario: 3 }]
+  };
+  records.orders.push(order);
+  const path = `/api/orders/${order.id}/status`;
+  const availability = async () => (await (await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: buyer })).json())[0].available;
+  assert.equal(await availability(), 0);
+
+  const denied = await request(path, { method: "PATCH", token: buyer, body: { status: "indeferido", versao: 1 } });
+  assert.equal(denied.status, 200);
+  assert.match((await denied.json()).comentarios.at(-1).texto, /indeferido.*saldo do pregão liberado/i);
+  assert.equal(await availability(), 5);
+
+  const competing = { id: "PED-COMPETINDO", status: "pendente", tenderId: "tender", departmentId: departmentC,
+    itens: [{ tenderItemId: "item", quantidade: 5 }] };
+  records.orders.push(competing);
+  assert.equal((await request(path, { method: "PATCH", token: buyer, body: { status: "em aberto", versao: 2 } })).status, 409);
+
+  records.orders.splice(records.orders.indexOf(competing), 1);
+  const reopened = await request(path, { method: "PATCH", token: buyer, body: { status: "em aberto", versao: 2 } });
+  assert.equal(reopened.status, 200);
+  assert.equal((await reopened.json()).status, "em aberto");
+  assert.equal(await availability(), 0);
+});
+
+test("pedido indeferido mantém consumidas as quantidades entregues e canceladas sem devolução", async (t) => {
+  const { request, records, token } = await setup(t);
+  records.tenders[0].items[0].total = 10000;
+  records.tenders[0].items[0].allocations[0].limit = 10000;
+  records.orders.push({ id: "PED-PARCIAL-INDEFERIDO", status: "indeferido", tenderId: "tender", departmentId: departmentC,
+    itens: [{ tenderItemId: "item", quantidade: 5, quantidade_entregue: 2, quantidade_cancelada: 2, quantidade_devolvida: 1 }] });
+  const response = await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: token("2") });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json())[0].available, 7);
+});
+
 test("exclusão de pedido exige comprador, versão atual e pedido pendente sem entregas ou notas", async (t) => {
   const { request, records, token } = await setup(t);
   const order = { id: "PED-EXCLUIR", versao: 1, status: "pendente", tenderId: "tender", departmentId: departmentC,
@@ -747,7 +790,10 @@ test("pedidos de pregão exigem quantidades inteiras e agrupam itens por fornece
   const created = await response.json();
   assert.equal(response.status, 201, created.error);
   assert.equal(created.pedidoPai, true);
+  assert.equal(created.creatorName, "Ana Exemplo");
+  assert.equal(created.departmentName, "Saúde");
   assert.equal(created.subPedidosDetalhes.length, 2);
+  assert.ok(created.subPedidosDetalhes.every((child) => child.creatorName === "Ana Exemplo"));
   assert.deepEqual(created.subPedidosDetalhes.map((child) => [child.fornecedor, child.itens[0].quantidade]), [
     ["Loja", 2], ["Outro fornecedor", 3]
   ]);
@@ -788,6 +834,7 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   assert.equal(createdResponse.status, 201);
   const created = await createdResponse.json();
   assert.equal(created.status, "pendente");
+  assert.equal(created.creatorName, "Ana Exemplo");
   assert.deepEqual(created.itens.map(({ lote, numero }) => [lote, numero]), [["Lote 1", "1"], ["Lote 2", "2"]]);
   assert.equal((await request(`/api/exemptions/${created.id}/documents`, { token: token("4") })).status, 404);
   assert.equal((await request(`/api/exemptions/${created.id}/documents`, { token: token("3") })).status, 403);
@@ -806,6 +853,7 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   assert.equal(first.status, 201);
   const child = await first.json();
   assert.equal(child.itens.length, 1);
+  assert.equal(child.creatorName, "Ana Exemplo");
   const creatorEvents = (await (await request("/api/notifications", { token: token("1") })).json()).events;
   assert.ok(creatorEvents.some((entry) => entry.orderId === created.id && /aprovado/.test(entry.text)));
   assert.ok(creatorEvents.some((entry) => entry.orderId === child.id && /gerada/.test(entry.text)));
@@ -1200,13 +1248,56 @@ test("administrador tem as permissões de comprador", async (t) => {
   })).status, 200);
 });
 
+test("edição consulta o autor e o departamento de pedidos existentes sem expor o autor publicamente", async (t) => {
+  const { request, records, token } = await setup(t);
+  const oldOrder = records.orders[0];
+  oldOrder.departmentId = departmentC;
+  oldOrder.notificationFollowers = ["ana"];
+  delete oldOrder.departmentName;
+  const oldModeratorOrder = records.orders[1];
+  oldModeratorOrder.departmentId = departmentC;
+  oldModeratorOrder.notificationFollowers = ["bia"];
+  delete oldModeratorOrder.departmentName;
+
+  const authenticated = await request("/api/orders", { token: token("2") });
+  assert.equal(authenticated.status, 200);
+  const orders = await authenticated.json();
+  const order = orders.find((entry) => entry.id === oldOrder.id);
+  assert.equal(order.creatorName, "Ana Exemplo");
+  assert.equal(order.departmentName, "Saúde");
+  const moderatorOrder = orders.find((entry) => entry.id === oldModeratorOrder.id);
+  assert.equal(moderatorOrder.creatorName, "🤖 Sistema");
+  assert.equal(moderatorOrder.departmentName, "Saúde");
+
+  const publicResponse = await request(`/api/orders?code=${oldOrder.codigo_fornecedor}`, { token: token("2") });
+  assert.equal(publicResponse.status, 200);
+  const publicOrder = (await publicResponse.json()).find((entry) => entry.id === oldOrder.id);
+  assert.equal(publicOrder.creatorName, undefined);
+});
+
+test("pedidos criados por compradores e administradores usam o autor Sistema", async (t) => {
+  const { request, records, token } = await setup(t);
+  const buyerOrder = await request("/api/orders", { method: "POST", token: token("2"), body: validOrder });
+  assert.equal(buyerOrder.status, 201);
+  assert.equal((await buyerOrder.json()).creatorName, "🤖 Sistema");
+
+  records.users[1].role = "administrador";
+  const adminOrder = await request("/api/orders", {
+    method: "POST", token: token("2"), body: { ...validOrder, AF: "43" }
+  });
+  assert.equal(adminOrder.status, 201);
+  assert.equal((await adminOrder.json()).creatorName, "🤖 Sistema");
+});
+
 test("perfis, escopo do fornecedor e conflitos são aplicados na API", async (t) => {
   const { request, token } = await setup(t);
   const supplier = token("3"), requester = token("1"), buyer = token("2");
   const own = await (await request("/api/orders", { token: supplier })).json();
   assert.equal(own.length, 1);
   assert.equal((await request("/api/orders", { method: "POST", token: supplier, body: validOrder })).status, 403);
-  assert.equal((await request("/api/orders", { method: "POST", token: requester, body: { ...validOrder, AF: "" } })).status, 201);
+  const created = await request("/api/orders", { method: "POST", token: requester, body: { ...validOrder, AF: "" } });
+  assert.equal(created.status, 201);
+  assert.equal((await created.json()).creatorName, "Ana Exemplo");
   assert.equal((await request("/api/orders/PED-000001", { method: "PUT", token: requester, body: { ...validOrder, versao: 1 } })).status, 403);
   assert.equal((await request("/api/orders/PED-000001/status", { method: "PATCH", token: requester, body: { status: "concluido", versao: 1 } })).status, 403);
   assert.equal((await request("/api/orders/PED-000002/deadline", { method: "PATCH", token: supplier, body: { data_entrega: "2027-01-01", versao: 1 } })).status, 409);

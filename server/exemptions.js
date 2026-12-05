@@ -11,6 +11,8 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
   const orderProjection = { _id: 0, notificationFollowers: 0, notificationMuted: 0, notificationFollowStarts: 0, notificationMuteStarts: 0 };
   const documents = db.collection("exemptionDocuments");
   const types = ["termo", "reserva", "demanda"];
+  const creatorLabel = (user) => ["comprador", "administrador"].includes(user.role)
+    ? "🤖 Sistema" : user.displayName || user.username;
   const upload = multer({ storage: multer.memoryStorage(), limits: {
     fileSize: 5 * 1024 * 1024, files: 3, fields: 1, fieldSize: 256 * 1024
   } }).fields(types.map((name) => ({ name, maxCount: 1 })));
@@ -76,6 +78,7 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
       const record = {
         ...validated.fields, ...recalculateOrder(validated.fields.itens), id: await counter(session),
         origem: "dispensa", departmentId: department.id, departmentName: department.name,
+        creatorName: creatorLabel(req.session),
         fornecedor: "", codigo_fornecedor: "", status: "pendente", versao: 1, notificationFollowers: [req.session.username],
         notificationFollowStarts: { [followKey(req.session.username)]: 0 },
         comentarios: validated.comments.map((texto) => ({ texto, autor: req.session.username,
@@ -150,6 +153,7 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
         const child = {
           id, data: parent.data, data_entrega: parent.data_entrega, descricao: parent.descricao,
           departmentId: parent.departmentId, departmentName: parent.departmentName, deliveryLocationId: parent.deliveryLocationId,
+          ...(parent.creatorName ? { creatorName: parent.creatorName } : {}),
           fornecedor: supplier.name, codigo_fornecedor: supplier.code, codigo_publico: crypto.randomBytes(16).toString("hex"),
           tipo_documento, AF, identificado: true, codigo_documento: code, codigos_documento: [code],
           ...recalculateOrder(selected), status: "em aberto", versao: 1, dispensaId: parent.id,
