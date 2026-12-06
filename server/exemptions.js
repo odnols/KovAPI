@@ -1,5 +1,7 @@
 "use strict";
 
+const { reserveRecord } = require("./catalog-links");
+
 const crypto = require("node:crypto");
 const multer = require("multer");
 const { validateOrder, recalculateOrder, documentCode } = require("./order");
@@ -51,7 +53,7 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
     const created = await transaction(db, async (session) => {
       await reserveDepartments(db, [input.departmentId], session);
       const department = await db.collection("departments").findOne({ id: input.departmentId }, { session });
-      const location = await db.collection("deliveryLocations").findOne({ id: validated.fields.deliveryLocationId }, { session });
+      const location = await reserveRecord(db, "deliveryLocations", { id: validated.fields.deliveryLocationId }, session);
       if (!department || !location) throw fail(400, "Departamento ou local de entrega não encontrado.");
       const seen = new Set();
       for (let index = 0; index < validated.fields.itens.length; index++) {
@@ -59,7 +61,7 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
         const item = validated.fields.itens[index];
         if (typeof raw.catalogItemId !== "string" || seen.has(raw.catalogItemId)) throw fail(400, "Selecione itens distintos do catálogo.");
         seen.add(raw.catalogItemId);
-        const catalogItem = await db.collection("catalogItems").findOne({ id: raw.catalogItemId }, { session });
+        const catalogItem = await reserveRecord(db, "catalogItems", { id: raw.catalogItemId }, session);
         if (!catalogItem) throw fail(400, "Um item do catálogo não está mais disponível.");
         const optionalItemText = (value) => {
           if (value === undefined) return undefined;
@@ -140,7 +142,7 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
       result = await transaction(db, async (session) => {
         const parent = await orders.findOne({ id: req.params.id, origem: "dispensa", status: "aprovado", versao }, { session });
         if (!parent) throw fail(409, "Dispensa não aprovada ou alterada. Atualize a página.");
-        const supplier = await db.collection("suppliers").findOne({ id: supplierId }, { session });
+        const supplier = await reserveRecord(db, "suppliers", { id: supplierId }, session);
         if (!supplier) throw fail(400, "Fornecedor não encontrado.");
         const selected = itens.map((entry) => {
           const item = parent.itens.find((candidate) => candidate.codigo === entry.codigo);

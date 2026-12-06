@@ -5,6 +5,7 @@ const { Writable } = require("node:stream");
 const { connectDatabase } = require("./db");
 const { hashPassword } = require("./auth");
 const { transaction, validateDepartmentIds, reserveDepartments } = require("./departments");
+const { reserveRecord } = require("./catalog-links");
 const { normalizeEmail } = require("./password-reset");
 
 async function main() {
@@ -37,9 +38,10 @@ async function main() {
   const { client, db } = await connectDatabase();
   try {
     const user = { username, role, email, emailKey: email, supplierCode: role === "fornecedor" ? extra : "", departmentIds, passwordHash: await hashPassword(password) };
-    if (role === "solicitador") {
+    if (role === "solicitador" || role === "fornecedor") {
       await transaction(db, async (session) => {
-        await reserveDepartments(db, departmentIds, session);
+        if (role === "solicitador") await reserveDepartments(db, departmentIds, session);
+        else await reserveRecord(db, "suppliers", { code: extra }, session);
         await db.collection("users").insertOne(user, { session });
       });
     } else {

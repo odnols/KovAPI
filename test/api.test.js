@@ -31,13 +31,15 @@ function fakeDatabase() {
       id: `PED-00000${index + 1}`, codigo_fornecedor: character.repeat(16), versao: 1, status: "em aberto", data: "2026-12-03", data_entrega: "2026-12-14", tipo_documento: "AF", AF: "42",
       comentarios: [{ texto: "privado", autor: "bia", data: new Date().toISOString() }]
     })),
-    invoices: [], cancellationAttachments: [], exemptionDocuments: [], notificationReads: [], deliveryLocations: [], counters: [{ _id: "orders", value: 2 }],
+    invoices: [], cancellationAttachments: [], exemptionDocuments: [], notificationReads: [],
+    deliveryLocations: [{ id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", name: "Local" }], counters: [{ _id: "orders", value: 2 }],
     departments: [
       { id: departmentA, name: "Compras", nameKey: "compras", revision: 0 },
       { id: departmentB, name: "Engenharia", nameKey: "engenharia", revision: 0 },
       { id: departmentC, name: "Saúde", nameKey: "saúde", revision: 0 }
     ],
     units: [{ id: "unit", name: "un" }],
+    itemNatures: [],
     suppliers: [{ id: "supplier", name: "Loja", code: "a".repeat(16), cnpj: "12345678000199", address: "Rua A", phone: "123", email: "loja@example.test" }],
     catalogItems: [{ id: "item", name: "Item", unitId: "unit", unit: "un" }],
     tenders: [{ id: "tender", name: "Pregão", expiresOn: "2099-12-31", limitsByDepartment: true, revision: 0,
@@ -45,14 +47,20 @@ function fakeDatabase() {
         lot: 1, number: 1, winnerMode: "item", supplierId: "supplier", supplierName: "Loja", supplierCode: "a".repeat(16), price: 3,
         allocations: [{ departmentId: departmentC, limit: 1000000000 }] }] }]
   };
+  const valuesAt = (value, parts) => {
+    if (Array.isArray(value)) return value.flatMap((entry) => valuesAt(entry, parts));
+    if (!parts.length) return [value];
+    return valuesAt(value?.[parts[0]], parts.slice(1));
+  };
   const matches = (item, query) => Object.entries(query).every(([key, value]) => {
     if (key === "$or") return value.some((clause) => matches(item, clause));
-    if (value && value.$gt) return item[key] > value.$gt;
-    if (value && value.$in) return value.$in.includes(item[key]);
-    if (value && Object.hasOwn(value, "$exists")) return (item[key] !== undefined) === value.$exists;
-    if (value instanceof ObjectId) return String(item[key]) === String(value);
-    if (Array.isArray(item[key])) return item[key].includes(value);
-    return item[key] === value;
+    const found = valuesAt(item, key.split("."));
+    if (value && value.$gt) return found.some((entry) => entry > value.$gt);
+    if (value && value.$in) return found.some((entry) => value.$in.includes(entry));
+    if (value && Object.hasOwn(value, "$exists")) return found.some((entry) => (entry !== undefined) === value.$exists);
+    if (value && Object.hasOwn(value, "$ne")) return found.every((entry) => entry !== value.$ne);
+    if (value instanceof ObjectId) return found.some((entry) => String(entry) === String(value));
+    return found.some((entry) => entry === value);
   });
   const projected = (item, projection) => {
     if (!item) return null;
@@ -498,6 +506,81 @@ test("cadastro manual e importação de itens respeitam limites de nome e descri
   assert.equal((await importItems(record)).status, 201);
   assert.equal((await importItems({ ...record, shortName: record.shortName + "N" })).status, 400);
   assert.equal((await importItems({ ...record, description: record.description + "D" })).status, 400);
+});
+
+test("naturezas são opcionais, editáveis e protegidas enquanto vinculadas a itens", async (t) => {
+  const { request, token } = await setup(t);
+  const buyer = token("2");
+  assert.equal((await request("/api/item-natures", { method: "POST", token: token("1"), body: { name: "Consumo" } })).status, 403);
+  let response = await request("/api/item-natures", { method: "POST", token: buyer, body: { name: "Materiais de expediente" } });
+  assert.equal(response.status, 201);
+  const nature = await response.json();
+  const item = { name: "Papel", abbreviation: "PAP", unitId: "unit", description: "", natureId: nature.id };
+  response = await request("/api/catalog-items", { method: "POST", token: buyer, body: item });
+  assert.equal(response.status, 201);
+  const saved = await response.json();
+  assert.equal(saved.natureId, nature.id);
+  assert.equal((await request(`/api/item-natures/${nature.id}`, { method: "DELETE", token: buyer })).status, 409);
+  assert.equal((await request(`/api/item-natures/${nature.id}`, { method: "PATCH", token: buyer, body: { name: "Expediente" } })).status, 200);
+  assert.equal((await (await request("/api/item-natures", { token: buyer })).json())[0].name, "Expediente");
+  const { natureId, ...legacyItem } = item;
+  response = await request(`/api/catalog-items/${saved.id}`, { method: "PATCH", token: buyer, body: legacyItem });
+  assert.equal((await response.json()).natureId, nature.id);
+  assert.equal((await request(`/api/catalog-items/${saved.id}`, { method: "PATCH", token: buyer, body: { ...item, natureId: "inexistente" } })).status, 400);
+  response = await request(`/api/catalog-items/${saved.id}`, { method: "PATCH", token: buyer, body: { ...item, natureId: "" } });
+  assert.equal((await response.json()).natureId, "");
+  assert.equal((await request(`/api/item-natures/${nature.id}`, { method: "DELETE", token: buyer })).status, 204);
+  assert.equal((await request("/api/catalog-items", { method: "POST", token: buyer, body: { ...item, natureId: nature.id } })).status, 400);
+  assert.equal((await request("/api/catalog-items", { method: "POST", token: buyer, body: { ...item, natureId: null } })).status, 400);
+  assert.equal((await request("/api/catalog-items", { method: "POST", token: buyer, body: legacyItem })).status, 201);
+});
+
+test("vínculos impedem exclusões e a API informa os motivos em todos os cadastros", async (t) => {
+  const { request, token, records } = await setup(t);
+  const buyer = token("2");
+  const nature = { id: "n1", name: "Consumo" };
+  const unit = { id: "u1", name: "Caixa" };
+  const product = { id: "i1", name: "Papel", unitId: "u1", natureId: "n1" };
+  const location = { id: "l1", name: "Local" };
+  const tender = { id: "t1", name: "Pregão", limitsByDepartment: false, departmentIds: [departmentA],
+    items: [{ itemId: "i1", supplierId: "s1", allocations: [{ departmentId: departmentB }] }] };
+  const supplier = { id: "s1", name: "Empresa", code: "e".repeat(16) };
+  records.itemNatures.push(nature);
+  records.units.push(unit);
+  records.catalogItems.push(product);
+  records.deliveryLocations.push(location);
+  records.tenders.push(tender);
+  records.suppliers.push(supplier);
+  records.orders.push({ id: "o1", tenderId: "t1", departmentId: departmentA, deliveryLocationId: "l1",
+    codigo_fornecedor: supplier.code, itens: [{ catalogItemId: "i1" }] });
+  records.users.push({ username: "representante", displayName: "Representante", role: "fornecedor", supplierCode: supplier.code, accountStatus: "approved" });
+  records.users.push({ username: "pendente", role: "fornecedor", supplierCode: supplier.code, accountStatus: "pending" });
+  records.users.push({ username: "recusado", role: "fornecedor", supplierCode: supplier.code, accountStatus: "rejected" });
+  assert.equal((await request("/api/catalog/deletion-blockers", { token: token("1") })).status, 403);
+  let blockers = await (await request("/api/catalog/deletion-blockers", { token: buyer })).json();
+  for (const [type, id] of [["units", "u1"], ["natures", "n1"], ["items", "i1"], ["locations", "l1"],
+    ["tenders", "t1"], ["departments", departmentA], ["departments", departmentB], ["suppliers", "s1"]]) assert.ok(blockers[type][id], type);
+  for (const path of ["/api/units/u1", "/api/item-natures/n1", "/api/catalog-items/i1", "/api/delivery-locations/l1",
+    "/api/tenders/t1", `/api/departments/${departmentA}`, `/api/departments/${departmentB}`, "/api/suppliers/s1"]) {
+    assert.equal((await request(path, { method: "DELETE", token: buyer })).status, 409, path);
+  }
+  const representatives = await (await request("/api/suppliers/s1/representatives", { token: buyer })).json();
+  assert.deepEqual(representatives, [{ username: "representante", displayName: "Representante" }]);
+  assert.equal((await request("/api/suppliers/s1/representatives", { token: token("1") })).status, 403);
+  records.orders.splice(records.orders.findIndex((order) => order.id === "o1"), 1);
+  assert.equal((await request("/api/suppliers/s1", { method: "DELETE", token: buyer })).status, 409);
+  records.tenders.splice(records.tenders.findIndex((entry) => entry.id === "t1"), 1);
+  assert.equal((await request("/api/suppliers/s1", { method: "DELETE", token: buyer })).status, 409);
+  records.users.splice(records.users.findIndex((user) => user.username === "representante"), 1);
+  assert.equal((await request("/api/suppliers/s1", { method: "DELETE", token: buyer })).status, 409);
+  records.users.splice(records.users.findIndex((user) => user.username === "pendente"), 1);
+  assert.equal((await request("/api/suppliers/s1", { method: "DELETE", token: buyer })).status, 204);
+  assert.equal((await request("/api/catalog-items/i1", { method: "DELETE", token: buyer })).status, 204);
+  assert.equal((await request("/api/units/u1", { method: "DELETE", token: buyer })).status, 204);
+  assert.equal((await request("/api/item-natures/n1", { method: "DELETE", token: buyer })).status, 204);
+  assert.equal((await request("/api/delivery-locations/l1", { method: "DELETE", token: buyer })).status, 204);
+  blockers = await (await request("/api/catalog/deletion-blockers", { token: buyer })).json();
+  assert.equal(blockers.suppliers.s1, undefined);
 });
 
 test("importação aceita 200 descrições completas sem exceder limite do corpo JSON", async (t) => {

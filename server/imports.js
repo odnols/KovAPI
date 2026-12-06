@@ -1,5 +1,7 @@
 "use strict";
 
+const { reserveRecord } = require("./catalog-links");
+
 const crypto = require("node:crypto");
 const multer = require("multer");
 const { fail, transaction } = require("./departments");
@@ -171,6 +173,7 @@ function mountImports(app, db, authenticate, allow, wrap) {
               units.push(unit);
               counts.units++;
             }
+            if (!await reserveRecord(db, "units", { id: unit.id }, session)) throw fail(409, "Unidade removida durante a importação.");
             const unitName = normalizeUnit(unit.name);
             const matches = products.filter((entry) => entry.unitId === unit.id &&
               key(entry.description || entry.name) === key(record.description));
@@ -185,13 +188,17 @@ function mountImports(app, db, authenticate, allow, wrap) {
               counts.items++;
             }
           }
-          if (type === "pregoes") entries.push({
+          if (type === "pregoes") {
+            if (!await reserveRecord(db, "catalogItems", { id: product.id }, session)) throw fail(409, "Item removido durante a importação.");
+            if (supplier && !await reserveRecord(db, "suppliers", { id: supplier.id }, session)) throw fail(409, "Fornecedor removido durante a importação.");
+            entries.push({
             id: crypto.randomUUID(), itemId: product.id, description: product.name, unit: normalizeUnit(product.unit),
             lot: record.lot, number: record.number, winnerMode: "item",
             ...(supplier ? { supplierId: supplier.id, supplierCode: supplier.code, supplierName: supplier.name } : {}),
             ...(record.price != null ? { price: record.price } : {}), brand: record.brand,
             total: Math.round(record.quantity * 1000), allocations: []
-          });
+            });
+          }
         }
         let tenderId = "";
         if (type === "pregoes") {

@@ -3,6 +3,7 @@
 const crypto = require("node:crypto");
 const { fail, transaction, reserveDepartments, validateDepartmentIds } = require("./departments");
 const { expirationDate, isExpirationDate, today } = require("./tender-date");
+const { reserveRecord, ensureDeletable } = require("./catalog-links");
 
 const storedQuantity = (value, allowZero = false) => {
   const scaled = value * 1000;
@@ -40,6 +41,7 @@ const description = (value, max = 300, preserveWhitespace = false) => {
 
 function catalog(db) {
   const units = db.collection("units");
+  const natures = db.collection("itemNatures");
   const items = db.collection("catalogItems");
   const tenders = db.collection("tenders");
   const orders = db.collection("orders");
@@ -110,7 +112,7 @@ function catalog(db) {
       if (!["lot", "item"].includes(entry.winnerMode)) throw fail(400, "Selecione o tipo de vencedor.");
       const supplierId = entry.supplierId === undefined ? "" : entry.supplierId;
       if (typeof supplierId !== "string") throw fail(400, "Selecione o fornecedor vencedor ou deixe o item deserto.");
-      const supplier = supplierId ? await db.collection("suppliers").findOne({ id: supplierId }, { session }) : null;
+      const supplier = supplierId ? await reserveRecord(db, "suppliers", { id: supplierId }, session) : null;
       if (supplierId && !supplier) throw fail(400, "Fornecedor vencedor não encontrado.");
       if ((supplier || entry.price != null) && (typeof entry.price !== "number" || !Number.isFinite(entry.price) || entry.price < 0 ||
           entry.price > 1e9 || Math.abs(entry.price * 100 - Math.round(entry.price * 100)) > 1e-6)) {
@@ -127,7 +129,7 @@ function catalog(db) {
         throw fail(400, "O lote deve ter um único vencedor ou vencedores por item, sem misturar modalidades.");
       }
       if (supplier) lots.set(entry.lot, { mode: entry.winnerMode, supplierId: entry.supplierId });
-      const item = await items.findOne({ id: entry.itemId }, { session });
+      const item = await reserveRecord(db, "catalogItems", { id: entry.itemId }, session);
       if (!item) throw fail(400, "Um item selecionado não está cadastrado.");
       const total = quantity(entry.total);
       const rawAllocations = entry.allocations === undefined && !limitsByDepartment ? [] : entry.allocations;
@@ -211,6 +213,10 @@ function catalog(db) {
       throw fail(403, "O departamento não está vinculado à sua conta.");
     }
     if (typeof departmentId !== "string") throw fail(400, "Selecione um departamento.");
+    if (fields.deliveryLocationId) {
+      const location = await reserveRecord(db, "deliveryLocations", { id: fields.deliveryLocationId }, session);
+      if (!location && (!previous || fields.deliveryLocationId !== previous.deliveryLocationId)) throw fail(400, "Local de entrega não encontrado.");
+    }
     const tender = await lock(tenderId, session);
     if (!previous && (!isExpirationDate(tender.expiresOn) || tender.expiresOn <= today())) {
       throw fail(409, isExpirationDate(tender.expiresOn) ? "A licitação está expirada." : "A licitação não possui data de expiração válida.");
@@ -254,6 +260,30 @@ function catalog(db) {
     return { tenderId, departmentId, tenderName: tender.name, departmentName: department.name };
   };
   const mount = (app, authenticate, allow, wrap) => {
+    app.get("/api/item-natures", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
+      res.json(await natures.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray());
+    }));
+    app.post("/api/item-natures", authenticate, allow("comprador"), wrap(async (req, res) => {
+      const nature = { id: crypto.randomUUID(), name: name(req.body?.name), revision: 0 };
+      await natures.insertOne(nature);
+      delete nature._id;
+      res.status(201).json(nature);
+    }));
+    app.patch("/api/item-natures/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+      const nature = await natures.findOneAndUpdate({ id: req.params.id }, { $set: { name: name(req.body?.name) } }, { returnDocument: "after" });
+      if (!nature) throw fail(404, "Natureza não encontrada.");
+      delete nature._id;
+      res.json(nature);
+    }));
+    app.delete("/api/item-natures/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+      await transaction(db, async (session) => {
+        const nature = await natures.findOneAndUpdate({ id: req.params.id }, { $inc: { revision: 1 } }, { session, returnDocument: "after" });
+        if (!nature) throw fail(404, "Natureza não encontrada.");
+        await ensureDeletable(db, "natures", nature.id, session);
+        await natures.deleteOne({ id: req.params.id }, { session });
+      });
+      res.status(204).end();
+    }));
     app.get("/api/units", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       res.json(await units.find({}, { projection: { _id: 0 } }).sort({ _id: -1 }).toArray());
     }));
@@ -279,10 +309,12 @@ function catalog(db) {
       res.json(unit);
     }));
     app.delete("/api/units/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
-      const item = await items.findOne({ unitId: req.params.id });
-      if (item) throw fail(409, "Não é possível excluir uma unidade vinculada a itens.");
-      const result = await units.deleteOne({ id: req.params.id });
-      if (!result.deletedCount) throw fail(404, "Unidade não encontrada.");
+      await transaction(db, async (session) => {
+        const unit = await reserveRecord(db, "units", { id: req.params.id }, session);
+        if (!unit) throw fail(404, "Unidade não encontrada.");
+        await ensureDeletable(db, "units", unit.id, session);
+        await units.deleteOne({ id: unit.id }, { session });
+      });
       res.status(204).end();
     }));
     app.get("/api/catalog-items", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
@@ -293,8 +325,17 @@ function catalog(db) {
       if (!unit) throw fail(400, "Selecione uma unidade de medida cadastrada.");
       const abbr = abbreviation(req.body?.abbreviation || "");
       const desc = description(req.body?.description || "", 2000, true);
-      const item = { id: crypto.randomUUID(), name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name };
-      await items.insertOne(item);
+      const natureId = req.body?.natureId === undefined ? "" : req.body.natureId;
+      if (typeof natureId !== "string") throw fail(400, "Selecione uma natureza válida.");
+      const item = { id: crypto.randomUUID(), name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name, natureId };
+      await transaction(db, async (session) => {
+        if (!await reserveRecord(db, "units", { id: unit.id }, session)) throw fail(400, "Unidade não encontrada.");
+        if (natureId) {
+          const result = await natures.updateOne({ id: natureId }, { $inc: { revision: 1 } }, { session });
+          if (!result.matchedCount) throw fail(400, "Natureza não encontrada.");
+        }
+        await items.insertOne(item, { session });
+      });
       delete item._id;
       res.status(201).json(item);
     }));
@@ -303,17 +344,28 @@ function catalog(db) {
       if (!unit) throw fail(400, "Selecione uma unidade de medida cadastrada.");
       const abbr = abbreviation(req.body?.abbreviation || "");
       const desc = description(req.body?.description || "", 2000, true);
-      const fields = { name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name };
-      const item = await items.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { returnDocument: "after" });
+      const natureId = req.body?.natureId;
+      if (natureId !== undefined && typeof natureId !== "string") throw fail(400, "Selecione uma natureza válida.");
+      const fields = { name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name, ...(natureId !== undefined ? { natureId } : {}) };
+      const item = await transaction(db, async (session) => {
+        if (!await reserveRecord(db, "units", { id: unit.id }, session)) throw fail(400, "Unidade não encontrada.");
+        if (natureId) {
+          const result = await natures.updateOne({ id: natureId }, { $inc: { revision: 1 } }, { session });
+          if (!result.matchedCount) throw fail(400, "Natureza não encontrada.");
+        }
+        return items.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { session, returnDocument: "after" });
+      });
       if (!item) throw fail(404, "Item não encontrado.");
       delete item._id;
       res.json(item);
     }));
     app.delete("/api/catalog-items/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
-      const tender = await tenders.findOne({ "items.itemId": req.params.id });
-      if (tender) throw fail(409, "Não é possível excluir um item vinculado a uma licitação.");
-      const result = await items.deleteOne({ id: req.params.id });
-      if (!result.deletedCount) throw fail(404, "Item não encontrado.");
+      await transaction(db, async (session) => {
+        const item = await reserveRecord(db, "catalogItems", { id: req.params.id }, session);
+        if (!item) throw fail(404, "Item não encontrado.");
+        await ensureDeletable(db, "items", item.id, session);
+        await items.deleteOne({ id: item.id }, { session });
+      });
       res.status(204).end();
     }));
     app.get("/api/tenders/summary", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
@@ -422,9 +474,7 @@ function catalog(db) {
     app.delete("/api/tenders/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
       await transaction(db, async (session) => {
         const tender = await lock(req.params.id, session);
-        if (await orders.findOne({ tenderId: tender.id }, { session })) {
-          throw fail(409, "Não é possível excluir uma licitação que possui pedidos.");
-        }
+        await ensureDeletable(db, "tenders", tender.id, session);
         await tenders.deleteOne({ id: tender.id }, { session });
       });
       res.status(204).end();
@@ -450,8 +500,12 @@ function catalog(db) {
       res.json(location);
     }));
     app.delete("/api/delivery-locations/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
-      const result = await deliveryLocations.deleteOne({ id: req.params.id });
-      if (!result.deletedCount) throw fail(404, "Local de entrega não encontrado.");
+      await transaction(db, async (session) => {
+        const location = await reserveRecord(db, "deliveryLocations", { id: req.params.id }, session);
+        if (!location) throw fail(404, "Local de entrega não encontrado.");
+        await ensureDeletable(db, "locations", location.id, session);
+        await deliveryLocations.deleteOne({ id: location.id }, { session });
+      });
       res.status(204).end();
     }));
   };

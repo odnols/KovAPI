@@ -8,6 +8,58 @@ const { connectDatabase } = require("../server/db");
 const { createApp } = require("../server/app");
 const { hashToken } = require("../server/auth");
 
+test("exclusão concorrente de fornecedor não deixa pregão sem vínculo", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
+  process.env.MONGODB_URI = process.env.TEST_MONGODB_URI;
+  process.env.MONGODB_DB = `kova_test_${crypto.randomUUID().replace(/-/g, "")}`;
+  const { client, db } = await connectDatabase();
+  t.after(async () => { await db.dropDatabase(); await client.close(); });
+  const buyer = "2".repeat(64), supplierId = crypto.randomUUID(), itemId = crypto.randomUUID();
+  await db.collection("users").insertOne({ username: "bia", role: "comprador" });
+  await db.collection("sessions").insertOne({ username: "bia", tokenHash: hashToken(buyer), expiresAt: new Date(Date.now() + 60000) });
+  await db.collection("suppliers").insertOne({ id: supplierId, name: "Loja", code: "a".repeat(16) });
+  await db.collection("catalogItems").insertOne({ id: itemId, name: "Papel", unit: "un" });
+  const server = createApp(db, ["http://localhost:5500"]).listen(0);
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { Authorization: `Bearer ${buyer}`, "Content-Type": "application/json" };
+  const tender = { name: "Pregão", expiresOn: "2099-12-31", items: [{
+    itemId, lot: 1, number: 1, winnerMode: "item", supplierId, price: 3, brand: "Marca", total: 10, allocations: []
+  }] };
+  const [created, deleted] = await Promise.all([
+    fetch(`${base}/api/tenders`, { method: "POST", headers, body: JSON.stringify(tender) }),
+    fetch(`${base}/api/suppliers/${supplierId}`, { method: "DELETE", headers })
+  ]);
+  assert.ok((created.status === 201 && deleted.status === 409) || (created.status === 400 && deleted.status === 204));
+  assert.equal(await db.collection("tenders").countDocuments({ "items.supplierId": supplierId }), created.status === 201 ? 1 : 0);
+  assert.equal(await db.collection("suppliers").countDocuments({ id: supplierId }), deleted.status === 204 ? 0 : 1);
+});
+
+test("vínculo e exclusão concorrentes de natureza não deixam item órfão", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
+  process.env.MONGODB_URI = process.env.TEST_MONGODB_URI;
+  process.env.MONGODB_DB = `kova_test_${crypto.randomUUID().replace(/-/g, "")}`;
+  const { client, db } = await connectDatabase();
+  t.after(async () => { await db.dropDatabase(); await client.close(); });
+  const buyer = "2".repeat(64);
+  const natureId = crypto.randomUUID();
+  await db.collection("users").insertOne({ username: "bia", role: "comprador" });
+  await db.collection("sessions").insertOne({ username: "bia", tokenHash: hashToken(buyer), expiresAt: new Date(Date.now() + 60000) });
+  await db.collection("units").insertOne({ id: "unit", name: "Unidade" });
+  await db.collection("itemNatures").insertOne({ id: natureId, name: "Consumo", revision: 0 });
+  const server = createApp(db, ["http://localhost:5500"]).listen(0);
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { Authorization: `Bearer ${buyer}`, "Content-Type": "application/json" };
+  const [created, deleted] = await Promise.all([
+    fetch(`${base}/api/catalog-items`, { method: "POST", headers, body: JSON.stringify({ name: "Papel", abbreviation: "PAP", unitId: "unit", natureId }) }),
+    fetch(`${base}/api/item-natures/${natureId}`, { method: "DELETE", headers })
+  ]);
+  assert.ok((created.status === 201 && deleted.status === 409) || (created.status === 400 && deleted.status === 204));
+  assert.equal(await db.collection("catalogItems").countDocuments({ natureId }), created.status === 201 ? 1 : 0);
+  assert.equal(await db.collection("itemNatures").countDocuments({ id: natureId }), deleted.status === 204 ? 0 : 1);
+});
+
 test("importações concorrentes não criam pregões duplicados", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
   process.env.MONGODB_URI = process.env.TEST_MONGODB_URI;
   process.env.MONGODB_DB = `kova_test_${crypto.randomUUID().replace(/-/g, "")}`;
@@ -98,7 +150,8 @@ test("persistência real de pedido, prazo, mensagens e nota fiscal", { skip: !pr
   const { client, db } = await connectDatabase();
   t.after(async () => { await db.dropDatabase(); await client.close(); });
   const requester = "1".repeat(64), supplier = "2".repeat(64), buyer = "3".repeat(64), otherRequester = "4".repeat(64);
-  const departmentId = crypto.randomUUID(), otherDepartmentId = crypto.randomUUID(), itemId = crypto.randomUUID(), tenderId = crypto.randomUUID();
+  const departmentId = crypto.randomUUID(), otherDepartmentId = crypto.randomUUID(), itemId = crypto.randomUUID(), tenderId = crypto.randomUUID(), locationId = crypto.randomUUID();
+  await db.collection("deliveryLocations").insertOne({ id: locationId, name: "Local" });
   await db.collection("suppliers").insertOne({ id: crypto.randomUUID(), name: "Loja", code: "a".repeat(16) });
   await db.collection("departments").insertOne({ id: departmentId, name: "Setor", nameKey: "setor", revision: 0 });
   await db.collection("users").insertMany([
@@ -127,7 +180,7 @@ test("persistência real de pedido, prazo, mensagens e nota fiscal", { skip: !pr
   });
 
   const data = { data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Pedido", fornecedor: "Loja",
-    codigo_fornecedor: "a".repeat(16), AF: "", tipo_documento: "OS", tenderId, departmentId, deliveryLocationId: crypto.randomUUID(),
+    codigo_fornecedor: "a".repeat(16), AF: "", tipo_documento: "OS", tenderId, departmentId, deliveryLocationId: locationId,
     itens: [{ catalogItemId: itemId, descricao: "Item", quantidade: 5, quantidade_entregue: 2, valor_unitario: 3 }],
     novos_comentarios: [] };
   const createdResponse = await request("/api/orders", requester, "POST", data);
@@ -246,6 +299,8 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
     const buyer = "4".repeat(64), requester = "5".repeat(64), other = "6".repeat(64);
     const departments = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
     const supplierId = crypto.randomUUID();
+    const locationId = crypto.randomUUID();
+    await db.collection("deliveryLocations").insertOne({ id: locationId, name: "Local" });
     await db.collection("suppliers").insertOne({ id: supplierId, name: "Loja", code: "a".repeat(16) });
     await db.collection("departments").insertMany(departments.map((id, index) => ({ id, name: `Setor ${index}`, nameKey: `setor ${index}`, revision: 0 })));
     await db.collection("users").insertMany([
@@ -281,7 +336,7 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
     tenderData.items[0].id = tender.items[0].id;
     assert.equal((await request(`/api/departments/${departments[2]}`, buyer, "DELETE")).status, 409);
     const order = { data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Pedido", fornecedor: "Loja",
-      codigo_fornecedor: "a".repeat(16), AF: "", tipo_documento: "AF", tenderId: tender.id, departmentId: departments[0], deliveryLocationId: crypto.randomUUID(),
+      codigo_fornecedor: "a".repeat(16), AF: "", tipo_documento: "AF", tenderId: tender.id, departmentId: departments[0], deliveryLocationId: locationId,
       itens: [{ tenderItemId: tender.items[0].id, descricao: "Produto", quantidade: 16, quantidade_entregue: 0, valor_unitario: 3 }], novos_comentarios: [] };
     assert.equal((await request("/api/orders", requester, "POST", { ...order, departmentId: departments[1] })).status, 403);
     assert.equal((await request("/api/orders", requester, "POST", { ...order, tenderId: "" })).status, 400);

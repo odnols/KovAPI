@@ -1,7 +1,8 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { fail } = require("./departments");
+const { fail, transaction } = require("./departments");
+const { reserveRecord, ensureDeletable } = require("./catalog-links");
 
 const supplierContactFields = (body) => {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw fail(400, "Informe os dados de contato do fornecedor.");
@@ -55,6 +56,23 @@ function mountSuppliers(app, db, authenticate, allow, wrap) {
       representativeCount: users.filter((user) => user.supplierCode === supplier.code &&
         (user.accountStatus === "approved" || user.accountStatus === undefined)).length
     })));
+  }));
+  app.get("/api/suppliers/:id/representatives", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const supplier = await suppliers.findOne({ id: req.params.id });
+    if (!supplier) throw fail(404, "Fornecedor não encontrado.");
+    const users = await db.collection("users").find({ role: "fornecedor", supplierCode: supplier.code },
+      { projection: { _id: 0, username: 1, displayName: 1, accountStatus: 1 } }).toArray();
+    res.json(users.filter((user) => user.accountStatus === "approved" || user.accountStatus === undefined)
+      .map((user) => ({ username: user.username, displayName: user.displayName || user.username })));
+  }));
+  app.delete("/api/suppliers/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+    await transaction(db, async (session) => {
+      const supplier = await reserveRecord(db, "suppliers", { id: req.params.id }, session);
+      if (!supplier) throw fail(404, "Fornecedor não encontrado.");
+      await ensureDeletable(db, "suppliers", supplier.id, session);
+      await suppliers.deleteOne({ id: supplier.id }, { session });
+    });
+    res.status(204).end();
   }));
   app.post("/api/suppliers", authenticate, allow("comprador"), wrap(async (req, res) => {
     const supplier = { id: crypto.randomUUID(), ...supplierFields(req.body) };

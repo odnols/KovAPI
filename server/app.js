@@ -13,6 +13,7 @@ const { validateOrder, documentCode, recalculateOrder } = require("./order");
 const { fail, transaction, validateDepartmentIds, reserveDepartments } = require("./departments");
 const { catalog } = require("./catalog");
 const { mountSuppliers, supplierContactFields } = require("./suppliers");
+const { reserveRecord, deletionBlockers } = require("./catalog-links");
 const { mountExemptions } = require("./exemptions");
 const { mountImports } = require("./imports");
 const { eventFields, followKey, participationUpdate, mountNotifications } = require("./notifications");
@@ -81,7 +82,14 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     };
     if (contact) record.supplierContact = contact;
     try {
-      await users.insertOne(record);
+      if (role === "fornecedor") {
+        await transaction(db, async (session) => {
+          await reserveRecord(db, "suppliers", { code: record.supplierCode }, session);
+          await users.insertOne(record, { session });
+        });
+      } else {
+        await users.insertOne(record);
+      }
     } catch (error) {
       if (error.code === 11000) return res.status(409).json({ error: "Nome de usuário ou e-mail indisponível." });
       throw error;
@@ -138,6 +146,9 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   }];
   const allow = (...roles) => (req, res, next) => (roles.includes(req.session.role) || (req.session.role === "administrador" && roles.includes("comprador")))
     ? next() : res.status(403).json({ error: "Seu perfil não tem permissão para esta ação." });
+  app.get("/api/catalog/deletion-blockers", authenticate, allow("comprador"), wrap(async (req, res) => {
+    res.json(await deletionBlockers(db));
+  }));
   mountSuppliers(app, db, authenticate, allow, wrap);
   const released = { $in: ["em aberto", "concluido"] };
   const orderAccess = (session) => {
@@ -200,7 +211,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         throw fail(409, "Não é possível excluir um departamento vinculado a usuários.");
       }
       if (await db.collection("tenders").findOne({ departmentIds: item.id }, { session }) ||
-          await db.collection("tenders").findOne({ limitsByDepartment: true, "items.allocations.departmentId": item.id }, { session })) {
+          await db.collection("tenders").findOne({ "items.allocations.departmentId": item.id }, { session })) {
         throw fail(409, "Não é possível excluir um departamento vinculado a uma licitação.");
       }
       if (await orders.findOne({ departmentId: item.id }, { session })) {
@@ -355,7 +366,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         await reserveDepartments(db, fields.departmentIds, session);
       } else if (decision === "approved" && user.role === "fornecedor") {
         if (departmentIds !== undefined) throw fail(400, "Não é possível alterar departamentos nesta decisão.");
-        const supplier = await db.collection("suppliers").findOne({ code: user.supplierCode }, { session });
+        const supplier = await reserveRecord(db, "suppliers", { code: user.supplierCode }, session);
         if (!supplier) throw fail(400, "Cadastre o fornecedor com o CPF ou CNPJ correspondente antes de aprovar o representante.");
         if (user.supplierContact) {
           const contact = supplierContactFields(user.supplierContact);
@@ -574,6 +585,15 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     const updated = await writeOrder(() => transaction(db, async (session) => {
       const current = await orders.findOne(filter, { session });
       if (!current) throw fail(409, "Pedido alterado ou removido. Recarregue a página antes de salvar.");
+      if (!current.tenderId) {
+        if (order.fields.codigo_fornecedor) {
+          await reserveRecord(db, "suppliers", { code: order.fields.codigo_fornecedor }, session);
+        }
+        if (order.fields.deliveryLocationId) {
+          const location = await reserveRecord(db, "deliveryLocations", { id: order.fields.deliveryLocationId }, session);
+          if (!location && order.fields.deliveryLocationId !== current.deliveryLocationId) throw fail(400, "Local de entrega não encontrado.");
+        }
+      }
       if (current.origem === "dispensa") throw fail(400, "A dispensa deve ser avaliada nos seus detalhes.");
       if (current.pedidoPai) throw fail(400, "Edite os sub-pedidos individualmente.");
       if (current.dispensaId) throw fail(400, "Itens e fornecedor de uma AF/OS de dispensa não podem ser alterados nesta edição.");
