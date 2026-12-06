@@ -183,10 +183,40 @@ async function setup(t, options = {}) {
 const validOrder = {
   data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Pedido", fornecedor: "Loja",
   codigo_fornecedor: "a".repeat(16), AF: "42", tipo_documento: "AF", tenderId: "tender", departmentId: departmentC,
-  deliveryLocationId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+  deliveryLocationId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", desdobros: [1, 2],
   itens: [{ catalogItemId: "item", descricao: "Item", quantidade: 5, quantidade_entregue: 2, valor_unitario: 3 }],
   novos_comentarios: []
 };
+
+test("desdobros são obrigatórios e estritos na criação e edição, inclusive de pedidos antigos", async (t) => {
+  const { request, records, token } = await setup(t);
+  const invalid = [undefined, null, [], "1", [0], [-1], [1.5], ["1"], [true], [null], [1, 1], [Number.MAX_SAFE_INTEGER + 1]];
+  const old = { ...validOrder, id: "PED-ANTIGO", status: "pendente", versao: 1 };
+  delete old.tenderId;
+  delete old.departmentId;
+  delete old.desdobros;
+  records.orders.push(old);
+  const edit = { ...validOrder, versao: 1 };
+  delete edit.tenderId;
+  delete edit.departmentId;
+  const listed = await (await request("/api/orders", { token: token("2") })).json();
+  assert.equal(Object.hasOwn(listed.find((entry) => entry.id === old.id), "desdobros"), false);
+  for (const desdobros of invalid) {
+    const create = await request("/api/orders", { method: "POST", token: token("1"), body: { ...validOrder, desdobros } });
+    const update = await request(`/api/orders/${old.id}`, { method: "PUT", token: token("2"), body: { ...edit, desdobros } });
+    assert.equal(create.status, 400, JSON.stringify(desdobros));
+    assert.equal(update.status, 400, JSON.stringify(desdobros));
+  }
+  assert.equal(Object.hasOwn(old, "desdobros"), false);
+  const values = [Number.MAX_SAFE_INTEGER, 1, 3];
+  const updated = await request(`/api/orders/${old.id}`, { method: "PUT", token: token("2"), body: { ...edit, desdobros: values } });
+  assert.equal(updated.status, 200);
+  assert.deepEqual((await updated.json()).desdobros, values);
+  assert.deepEqual(old.desdobros, values);
+  const created = await request("/api/orders", { method: "POST", token: token("1"), body: { ...validOrder, AF: "", desdobros: [7] } });
+  assert.equal(created.status, 201);
+  assert.deepEqual((await created.json()).desdobros, [7]);
+});
 
 test("licitações exigem quantidades inteiras e mantêm o saldo histórico fracionário", async (t) => {
   const { request, records, token } = await setup(t);
@@ -856,7 +886,7 @@ test("pedidos de pregão exigem quantidades inteiras e agrupam itens por fornece
   const order = {
     data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Pregão", tipo_documento: "AF",
     tenderId: tender.id, departmentId: departmentC, deliveryLocationId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
-    novos_comentarios: [],
+    novos_comentarios: [], desdobros: [12, 34],
     itens: [
       { tenderItemId: firstItem.id, catalogItemId: firstItem.itemId, descricao: firstItem.description,
         quantidade: 2, quantidade_entregue: 0, valor_unitario: firstItem.price },
@@ -868,6 +898,9 @@ test("pedidos de pregão exigem quantidades inteiras e agrupam itens por fornece
   const rejected = await request("/api/order-groups", { method: "POST", token: token("1"), body: fractional });
   assert.equal(rejected.status, 400);
   assert.match((await rejected.json()).error, /quantidades inteiras/i);
+  for (const desdobros of [undefined, [], [1, 1], [1.5], ["1"]]) {
+    assert.equal((await request("/api/order-groups", { method: "POST", token: token("1"), body: { ...order, desdobros } })).status, 400);
+  }
 
   const response = await request("/api/order-groups", { method: "POST", token: token("1"), body: order });
   const created = await response.json();
@@ -876,6 +909,8 @@ test("pedidos de pregão exigem quantidades inteiras e agrupam itens por fornece
   assert.equal(created.creatorName, "Ana Exemplo");
   assert.equal(created.departmentName, "Saúde");
   assert.equal(created.subPedidosDetalhes.length, 2);
+  assert.deepEqual(created.desdobros, [12, 34]);
+  assert.ok(created.subPedidosDetalhes.every((child) => JSON.stringify(child.desdobros) === JSON.stringify([12, 34])));
   assert.ok(created.subPedidosDetalhes.every((child) => child.creatorName === "Ana Exemplo"));
   assert.deepEqual(created.subPedidosDetalhes.map((child) => [child.fornecedor, child.itens[0].quantidade]), [
     ["Loja", 2], ["Outro fornecedor", 3]
@@ -884,6 +919,14 @@ test("pedidos de pregão exigem quantidades inteiras e agrupam itens por fornece
   assert.equal(notifications.filter((entry) => entry.orderId === created.id).length, 1);
   assert.match(notifications.find((entry) => entry.orderId === created.id).text, /Pedido criado/);
   assert.equal(notifications.some((entry) => created.subPedidosDetalhes.some((child) => child.id === entry.orderId)), false);
+  const first = created.subPedidosDetalhes[0];
+  const edited = await request(`/api/orders/${first.id}`, { method: "PUT", token: token("2"),
+    body: { ...validOrder, AF: "", versao: 1, desdobros: [99] } });
+  assert.equal(edited.status, 200);
+  const parent = (await (await request("/api/orders", { token: token("2") })).json()).find((entry) => entry.id === created.id);
+  assert.deepEqual(parent.desdobros, [12, 34]);
+  assert.deepEqual(parent.subPedidosDetalhes.find((child) => child.id === first.id).desdobros, [99]);
+  assert.deepEqual(parent.subPedidosDetalhes.find((child) => child.id !== first.id).desdobros, [12, 34]);
 });
 
 test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isoladas", async (t) => {
@@ -896,7 +939,7 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   records.sessions.push({ username: "outro", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
   const input = {
     data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa", departmentId: departmentC,
-    deliveryLocationId: location, novos_comentarios: [],
+    deliveryLocationId: location, novos_comentarios: [], desdobros: [12, 34],
     itens: ["item", "item2"].map((id, index) => ({ catalogItemId: id, descricao: "Item",
       lote: `Lote ${index + 1}`, numero: String(index + 1),
       quantidade: 2, quantidade_entregue: 0, valor_unitario: 3 }))
@@ -913,10 +956,16 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   const invalidPdf = form("termo");
   invalidPdf.append("termo", new Blob(["não é PDF"]), "termo.pdf");
   assert.equal((await request("/api/exemptions", { method: "POST", token: token("1"), body: invalidPdf })).status, 400);
+  for (const desdobros of [undefined, [], [1, 1], [0], ["1"]]) {
+    input.desdobros = desdobros;
+    assert.equal((await request("/api/exemptions", { method: "POST", token: token("1"), body: form() })).status, 400);
+  }
+  input.desdobros = [12, 34];
   const createdResponse = await request("/api/exemptions", { method: "POST", token: token("1"), body: form() });
   assert.equal(createdResponse.status, 201);
   const created = await createdResponse.json();
   assert.equal(created.status, "pendente");
+  assert.deepEqual(created.desdobros, [12, 34]);
   assert.equal(created.creatorName, "Ana Exemplo");
   assert.deepEqual(created.itens.map(({ lote, numero }) => [lote, numero]), [["Lote 1", "1"], ["Lote 2", "2"]]);
   assert.equal((await request(`/api/exemptions/${created.id}/documents`, { token: token("4") })).status, 404);
@@ -932,10 +981,12 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
     body: { versao: 1, decision: "aprovado" } });
   assert.equal(approved.status, 200);
   formalization.versao = 2;
-  const first = await request(`/api/exemptions/${created.id}/formalizations`, { method: "POST", token: token("2"), body: formalization });
+  const first = await request(`/api/exemptions/${created.id}/formalizations`, { method: "POST", token: token("2"),
+    body: { ...formalization, desdobros: [999] } });
   assert.equal(first.status, 201);
   const child = await first.json();
   assert.equal(child.itens.length, 1);
+  assert.deepEqual(child.desdobros, [12, 34]);
   assert.equal(child.creatorName, "Ana Exemplo");
   const creatorEvents = (await (await request("/api/notifications", { token: token("1") })).json()).events;
   assert.ok(creatorEvents.some((entry) => entry.orderId === created.id && /aprovado/.test(entry.text)));
@@ -952,6 +1003,7 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
     versao: 3, supplierId: "supplier2", tipo_documento: "AF", AF: "100", itens: [{ codigo: 2, preco: 5 }]
   } });
   assert.equal(second.status, 201);
+  assert.deepEqual((await second.json()).desdobros, [12, 34]);
   assert.equal(records.orders.find((order) => order.id === created.id).status, "formalizado");
   const supplierOrders = await (await request("/api/orders", { token: token("3") })).json();
   assert.ok(supplierOrders.some((order) => order.id === child.id));
@@ -961,6 +1013,7 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   const publicOrders = await (await request(`/api/orders?code=${child.codigo_publico}`)).json();
   assert.equal(publicOrders.length, 1);
   assert.equal(publicOrders[0].id, child.id);
+  assert.deepEqual(publicOrders[0].desdobros, [12, 34]);
   assert.equal(publicOrders[0].comentarios, undefined);
   const rejected = await (await request("/api/exemptions", { method: "POST", token: token("1"), body: form() })).json();
   assert.equal((await request(`/api/exemptions/${rejected.id}/decision`, { method: "PATCH", token: token("2"),
@@ -969,6 +1022,32 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
     body: { versao: 2, decision: "aprovado" } })).status, 409);
   assert.equal((await request(`/api/exemptions/${rejected.id}/formalizations`, { method: "POST", token: token("2"),
     body: { ...formalization, versao: 2 } })).status, 409);
+  const legacy = await (await request("/api/exemptions", { method: "POST", token: token("1"), body: form() })).json();
+  delete records.orders.find((order) => order.id === legacy.id).desdobros;
+  assert.equal((await request(`/api/exemptions/${legacy.id}/decision`, { method: "PATCH", token: token("2"),
+    body: { versao: 1, decision: "aprovado" } })).status, 200);
+  const legacyRecord = records.orders.find((order) => order.id === legacy.id);
+  for (const desdobros of [undefined, null, [], "1", [0], [-1], [1.5], ["1"], [true], [null], [1, 1], [Number.MAX_SAFE_INTEGER + 1]]) {
+    const invalid = await request(`/api/exemptions/${legacy.id}/formalizations`, { method: "POST", token: token("2"),
+      body: { ...formalization, versao: 2, AF: "101", desdobros } });
+    assert.equal(invalid.status, 400, JSON.stringify(desdobros));
+    assert.equal(Object.hasOwn(legacyRecord, "desdobros"), false);
+    assert.equal(legacyRecord.versao, 2);
+    assert.equal(records.orders.some((order) => order.dispensaId === legacy.id), false);
+  }
+  const legacyChild = await request(`/api/exemptions/${legacy.id}/formalizations`, { method: "POST", token: token("2"),
+    body: { ...formalization, versao: 2, AF: "101", desdobros: [7, Number.MAX_SAFE_INTEGER] } });
+  assert.equal(legacyChild.status, 201);
+  assert.deepEqual((await legacyChild.json()).desdobros, [7, Number.MAX_SAFE_INTEGER]);
+  assert.deepEqual(legacyRecord.desdobros, [7, Number.MAX_SAFE_INTEGER]);
+  const legacySecond = await request(`/api/exemptions/${legacy.id}/formalizations`, { method: "POST", token: token("2"),
+    body: { versao: 3, supplierId: "supplier2", tipo_documento: "AF", AF: "102",
+      itens: [{ codigo: 2, preco: 5 }], desdobros: [1, 1] } });
+  assert.equal(legacySecond.status, 201);
+  assert.deepEqual((await legacySecond.json()).desdobros, [7, Number.MAX_SAFE_INTEGER]);
+  assert.deepEqual(legacyRecord.desdobros, [7, Number.MAX_SAFE_INTEGER]);
+  assert.deepEqual(records.orders.filter((order) => order.dispensaId === legacy.id).map((order) => order.desdobros),
+    [[7, Number.MAX_SAFE_INTEGER], [7, Number.MAX_SAFE_INTEGER]]);
   const item = await request("/api/catalog-items", { method: "POST", token: token("1"), body: {
     name: "Produto novo", abbreviation: "Produto novo", unitId: "unit", description: "Descrição"
   } });
@@ -1131,7 +1210,7 @@ test("pregão permite acesso somente aos departamentos vinculados", async (t) =>
   const group = {
     tenderId: tender.id, departmentId: departmentA, deliveryLocationId: validOrder.deliveryLocationId,
     data: validOrder.data, data_entrega: validOrder.data_entrega, descricao: "Pedido", tipo_documento: "AF",
-    novos_comentarios: [], itens: [{ tenderItemId: tender.items[0].id, catalogItemId: "item",
+    novos_comentarios: [], desdobros: [1], itens: [{ tenderItemId: tender.items[0].id, catalogItemId: "item",
       descricao: "Item", quantidade: 1, quantidade_entregue: 0, valor_unitario: 3 }]
   };
   const rejectedGroup = await request("/api/order-groups", { method: "POST", token: otherRequester, body: group });
@@ -1284,6 +1363,25 @@ test("consulta pública exige código e não revela mensagens", async (t) => {
   assert.equal("comentarios" in orders[0], false);
   assert.equal((await request("/api/orders/PED-000001/invoices")).status, 401);
   assert.equal((await request("/api/orders", { method: "POST", body: validOrder })).status, 401);
+});
+
+test("consulta de pedidos inclui descrições completas somente dos itens autorizados", async (t) => {
+  const { request, records, token } = await setup(t);
+  records.catalogItems.push({ id: "outro", name: "Outro", description: "Descrição privada de outro item" });
+  records.catalogItems[0].description = "Descrição completa do item";
+  records.orders[0].itens = [
+    { descricao: "Item abreviado", catalogItemId: "item" },
+    { descricao: "Item antigo" }
+  ];
+  records.orders[1].itens = [{ descricao: "Outro", catalogItemId: "outro" }];
+  const publicOrders = await (await request(`/api/orders?code=${"a".repeat(16)}`)).json();
+  assert.equal(publicOrders.length, 1);
+  assert.equal(publicOrders[0].itens[0].fullDescription, "Descrição completa do item");
+  assert.equal(publicOrders[0].itens[1].fullDescription, undefined);
+  assert.doesNotMatch(JSON.stringify(publicOrders), /Descrição privada de outro item/);
+  const supplierOrders = await (await request("/api/orders", { token: token("3") })).json();
+  assert.equal(supplierOrders[0].itens[0].fullDescription, "Descrição completa do item");
+  assert.equal(records.orders[0].itens[0].fullDescription, undefined);
 });
 
 test("solicitador acessa pedidos não enviados somente dos seus departamentos", async (t) => {

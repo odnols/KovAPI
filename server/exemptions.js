@@ -4,7 +4,7 @@ const { reserveRecord } = require("./catalog-links");
 
 const crypto = require("node:crypto");
 const multer = require("multer");
-const { validateOrder, recalculateOrder, documentCode } = require("./order");
+const { validateOrder, validateDesdobros, recalculateOrder, documentCode } = require("./order");
 const { fail, transaction, reserveDepartments } = require("./departments");
 const { eventFields, followKey, participationUpdate } = require("./notifications");
 
@@ -142,6 +142,10 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
       result = await transaction(db, async (session) => {
         const parent = await orders.findOne({ id: req.params.id, origem: "dispensa", status: "aprovado", versao }, { session });
         if (!parent) throw fail(409, "Dispensa não aprovada ou alterada. Atualize a página.");
+        const missingDesdobros = parent.desdobros === undefined;
+        let desdobros;
+        try { desdobros = missingDesdobros ? validateDesdobros(req.body.desdobros) : [...parent.desdobros]; }
+        catch (error) { throw fail(400, error.message); }
         const supplier = await reserveRecord(db, "suppliers", { id: supplierId }, session);
         if (!supplier) throw fail(400, "Fornecedor não encontrado.");
         const selected = itens.map((entry) => {
@@ -154,6 +158,7 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
         const releaseComment = systemComment(`AF/OS gerada por ${req.session.displayName}.`, req.session);
         const child = {
           id, data: parent.data, data_entrega: parent.data_entrega, descricao: parent.descricao,
+          desdobros: [...desdobros],
           departmentId: parent.departmentId, departmentName: parent.departmentName, deliveryLocationId: parent.deliveryLocationId,
           ...(parent.creatorName ? { creatorName: parent.creatorName } : {}),
           fornecedor: supplier.name, codigo_fornecedor: supplier.code, codigo_publico: crypto.randomBytes(16).toString("hex"),
@@ -175,7 +180,8 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
           finalPrice: itens.find((entry) => entry.codigo === item.codigo).preco
         } : item);
         const update = await orders.updateOne({ id: parent.id, origem: "dispensa", status: "aprovado", versao },
-          { $set: { itens: updatedItems, status: updatedItems.every((item) => item.formalizacaoId) ? "formalizado" : "aprovado" },
+          { $set: { itens: updatedItems, status: updatedItems.every((item) => item.formalizacaoId) ? "formalizado" : "aprovado",
+            ...(missingDesdobros ? { desdobros: [...desdobros] } : {}) },
             $inc: { versao: 1 }, $push: { comentarios: systemComment(`AF/OS ${tipo_documento} ${AF} gerada por ${req.session.displayName}.`, req.session) },
             ...participationUpdate(req.session) }, { session });
         if (!update.matchedCount) throw fail(409, "Dispensa alterada. Atualize a página.");

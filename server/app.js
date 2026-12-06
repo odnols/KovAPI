@@ -431,9 +431,14 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       projection: { _id: 0, id: 1, name: 1, description: 1 }
     }).toArray() : [];
     const byId = new Map(locations.map((location) => [location.id, location]));
+    const itemIds = [...new Set(result.flatMap((order) => (order.itens || []).map((item) => item.catalogItemId)).filter(Boolean))];
+    const products = itemIds.length ? await db.collection("catalogItems").find({ id: { $in: itemIds } }, {
+      projection: { _id: 0, id: 1, description: 1 }
+    }).toArray() : [];
+    const descriptions = new Map(products.map((item) => [item.id, item.description]));
     const parentIds = result.filter((order) => order.pedidoPai).map((order) => order.id);
     const children = parentIds.length ? await orders.find({ pedidoPaiId: { $in: parentIds } }, {
-      projection: { _id: 0, id: 1, pedidoPaiId: 1, fornecedor: 1, status: 1, total: 1, valor_entregue: 1, valor_aberto: 1 }
+      projection: { _id: 0, id: 1, pedidoPaiId: 1, fornecedor: 1, status: 1, total: 1, valor_entregue: 1, valor_aberto: 1, desdobros: 1 }
     }).sort({ id: 1 }).toArray() : [];
     const summaryOf = (parentId) => children.filter((child) => child.pedidoPaiId === parentId);
     const groupStatus = (list) => !list.length || list.every((child) => child.status === "pendente") ? "pendente"
@@ -447,7 +452,11 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       const departmentName = order.departmentName || departmentById.get(order.departmentId);
       const extra = order.pedidoPai ? { subPedidosDetalhes: list, status: groupStatus(list),
         ...(list.length ? { total: sum("total"), valor_entregue: sum("valor_entregue"), valor_aberto: sum("valor_aberto") } : {}) } : {};
-      return { ...order, ...(creatorName ? { creatorName } : {}), ...(departmentName ? { departmentName } : {}),
+      const itens = order.itens?.map((item) => {
+        const fullDescription = descriptions.get(item.catalogItemId);
+        return fullDescription ? { ...item, fullDescription } : item;
+      });
+      return { ...order, ...(itens ? { itens } : {}), ...(creatorName ? { creatorName } : {}), ...(departmentName ? { departmentName } : {}),
         ...extra, deliveryLocation: location ? { name: location.name, description: location.description } : null };
     }));
   }));
@@ -562,7 +571,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       const parent = {
         id: parentId, pedidoPai: true, subPedidos: children.map((child) => child.id),
         data: first.data, data_entrega: first.data_entrega, descricao: first.descricao, fornecedor: "", codigo_fornecedor: "",
-        tipo_documento: first.tipo_documento, AF: "", deliveryLocationId: first.deliveryLocationId,
+        tipo_documento: first.tipo_documento, AF: "", deliveryLocationId: first.deliveryLocationId, desdobros: [...first.desdobros],
         departmentId: first.departmentId, departmentName: first.departmentName, tenderName: first.tenderName,
         ...recalculateOrder(itens), status: "pendente",
         creatorName: creatorLabel(req.session),

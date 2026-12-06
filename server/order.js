@@ -1,5 +1,14 @@
 "use strict";
 
+function validateDesdobros(value) {
+  if (!Array.isArray(value) || !value.length ||
+      value.some((entry) => !Number.isSafeInteger(entry) || entry <= 0) ||
+      new Set(value).size !== value.length) {
+    throw new Error("Informe um ou mais desdobros inteiros positivos, seguros e distintos.");
+  }
+  return [...value];
+}
+
 function documentCode(type, number, date) {
   if (!number || !type) return "";
   if (!["AF", "OS"].includes(type) || typeof number !== "string" || !/^\d{1,80}$/.test(number)) {
@@ -35,6 +44,7 @@ function recalculateOrder(items) {
 
 function validateOrder(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Pedido inválido.");
+  const desdobros = validateDesdobros(input.desdobros);
   const text = (value, max, required = true) => {
     if (typeof value !== "string" || value.trim().length > max || (required && !value.trim())) {
       throw new Error("Verifique os campos do pedido.");
@@ -94,10 +104,10 @@ function validateOrder(input) {
     fields: {
       data: date(input.data), data_entrega: date(input.data_entrega), descricao: text(input.descricao, 180),
       fornecedor: text(input.fornecedor, 180), codigo_fornecedor: codigo, cnpj_fornecedor: cnpjCpf, AF: numeroDocumento, tipo_documento: tipoDocumento,
-      deliveryLocationId, itens, total, valor_entregue, valor_aberto: round(total - valor_entregue)
+      deliveryLocationId, desdobros, itens, total, valor_entregue, valor_aberto: round(total - valor_entregue)
     },
     comments: novos.map((comment) => text(comment, 2000))
   };
 }
 
-module.exports = { validateOrder, documentCode, recalculateOrder };
+module.exports = { validateOrder, validateDesdobros, documentCode, recalculateOrder };

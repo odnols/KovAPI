@@ -129,19 +129,23 @@ test("dispensa persiste PDFs e impede formalização concorrente duplicada", { s
   });
   const data = new FormData();
   data.append("order", JSON.stringify({ data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa",
-    departmentId, deliveryLocationId: locationId, novos_comentarios: [],
+    departmentId, deliveryLocationId: locationId, novos_comentarios: [], desdobros: [12, 34],
     itens: [{ catalogItemId: itemId, descricao: "Papel", quantidade: 2, quantidade_entregue: 0, valor_unitario: 3 }] }));
   for (const type of ["termo", "reserva", "demanda"]) data.append(type, new Blob(["%PDF-1.4 teste"]), `${type}.pdf`);
   const createdResponse = await request("/api/exemptions", requester, "POST", data);
   assert.equal(createdResponse.status, 201);
   const created = await createdResponse.json();
   assert.equal(await db.collection("exemptionDocuments").countDocuments({ orderId: created.id }), 3);
+  await db.collection("orders").updateOne({ id: created.id }, { $unset: { desdobros: "" } });
   assert.equal((await request(`/api/exemptions/${created.id}/decision`, buyer, "PATCH", { versao: 1, decision: "aprovado" })).status, 200);
-  const form = { versao: 2, supplierId, tipo_documento: "AF", AF: "100", itens: [{ codigo: 1, preco: 4 }] };
+  const form = { versao: 2, supplierId, tipo_documento: "AF", AF: "100", itens: [{ codigo: 1, preco: 4 }], desdobros: [12, 34] };
   const race = await Promise.all([1, 2].map(() => request(`/api/exemptions/${created.id}/formalizations`, buyer, "POST", form)));
   assert.deepEqual(race.map((response) => response.status).sort(), [201, 409]);
   assert.equal(await db.collection("orders").countDocuments({ dispensaId: created.id }), 1);
-  assert.equal((await db.collection("orders").findOne({ id: created.id })).status, "formalizado");
+  assert.deepEqual((await db.collection("orders").findOne({ dispensaId: created.id })).desdobros, [12, 34]);
+  const parent = await db.collection("orders").findOne({ id: created.id });
+  assert.equal(parent.status, "formalizado");
+  assert.deepEqual(parent.desdobros, [12, 34]);
 });
 
 test("persistência real de pedido, prazo, mensagens e nota fiscal", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
@@ -180,13 +184,15 @@ test("persistência real de pedido, prazo, mensagens e nota fiscal", { skip: !pr
   });
 
   const data = { data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Pedido", fornecedor: "Loja",
-    codigo_fornecedor: "a".repeat(16), AF: "", tipo_documento: "OS", tenderId, departmentId, deliveryLocationId: locationId,
+    codigo_fornecedor: "a".repeat(16), AF: "", tipo_documento: "OS", tenderId, departmentId, deliveryLocationId: locationId, desdobros: [1],
     itens: [{ catalogItemId: itemId, descricao: "Item", quantidade: 5, quantidade_entregue: 2, valor_unitario: 3 }],
     novos_comentarios: [] };
   const createdResponse = await request("/api/orders", requester, "POST", data);
   assert.equal(createdResponse.status, 201);
   const created = await createdResponse.json();
   assert.equal(created.id, "PED-000001");
+  assert.deepEqual(created.desdobros, [1]);
+  assert.deepEqual((await db.collection("orders").findOne({ id: created.id })).desdobros, [1]);
   assert.equal(created.status, "pendente");
   assert.equal((await (await request("/api/orders", supplier)).json()).length, 0);
   assert.equal((await (await request("/api/orders", otherRequester)).json()).length, 0);
@@ -336,7 +342,7 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
     tenderData.items[0].id = tender.items[0].id;
     assert.equal((await request(`/api/departments/${departments[2]}`, buyer, "DELETE")).status, 409);
     const order = { data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Pedido", fornecedor: "Loja",
-      codigo_fornecedor: "a".repeat(16), AF: "", tipo_documento: "AF", tenderId: tender.id, departmentId: departments[0], deliveryLocationId: locationId,
+      codigo_fornecedor: "a".repeat(16), AF: "", tipo_documento: "AF", tenderId: tender.id, departmentId: departments[0], deliveryLocationId: locationId, desdobros: [1],
       itens: [{ tenderItemId: tender.items[0].id, descricao: "Produto", quantidade: 16, quantidade_entregue: 0, valor_unitario: 3 }], novos_comentarios: [] };
     assert.equal((await request("/api/orders", requester, "POST", { ...order, departmentId: departments[1] })).status, 403);
     assert.equal((await request("/api/orders", requester, "POST", { ...order, tenderId: "" })).status, 400);
