@@ -382,10 +382,15 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     });
     res.json({ username: updated.username, accountStatus: updated.accountStatus });
   }));
-  app.get("/api/orders", identify, wrap(async (req, res) => {
+  app.get(["/api/orders", "/api/delivery-orders"], identify, wrap(async (req, res) => {
     let filter = {};
     let projection = orderProjection;
-    if (!req.session) {
+    if (req.path === "/api/delivery-orders") {
+      if (!req.session) return res.status(401).json({ error: "Entre na sua conta para consultar os endereços de entrega." });
+      filter = { status: { $nin: ["pendente", "indeferido"] }, pedidoPai: { $ne: true } };
+      if (req.session.role === "solicitador") filter.departmentId = { $in: req.session.departmentIds };
+      if (req.session.role === "fornecedor") Object.assign(filter, orderAccess(req.session));
+    } else if (!req.session) {
       if (typeof req.query.code !== "string" || !/^(?:[a-f0-9]{16}|[a-f0-9]{32})$/i.test(req.query.code)) {
         return res.status(400).json({ error: "Informe um código de consulta válido." });
       }

@@ -57,6 +57,7 @@ function fakeDatabase() {
     const found = valuesAt(item, key.split("."));
     if (value && value.$gt) return found.some((entry) => entry > value.$gt);
     if (value && value.$in) return found.some((entry) => value.$in.includes(entry));
+    if (value && value.$nin) return found.every((entry) => !value.$nin.includes(entry));
     if (value && Object.hasOwn(value, "$exists")) return found.some((entry) => (entry !== undefined) === value.$exists);
     if (value && Object.hasOwn(value, "$ne")) return found.every((entry) => entry !== value.$ne);
     if (value instanceof ObjectId) return found.some((entry) => String(entry) === String(value));
@@ -1382,6 +1383,26 @@ test("consulta de pedidos inclui descrições completas somente dos itens autori
   const supplierOrders = await (await request("/api/orders", { token: token("3") })).json();
   assert.equal(supplierOrders[0].itens[0].fullDescription, "Descrição completa do item");
   assert.equal(records.orders[0].itens[0].fullDescription, undefined);
+});
+
+test("consulta por endereço restringe pedidos por perfil e departamento", async (t) => {
+  const { request, token, records } = await setup(t);
+  records.orders[0].departmentId = departmentC;
+  records.orders[1].departmentId = departmentB;
+  records.orders.push(
+    { ...records.orders[0], id: "PED-000003", status: "pendente" },
+    { ...records.orders[0], id: "PED-000004", status: "indeferido" },
+    { ...records.orders[0], id: "PED-000005", pedidoPai: true },
+    { ...records.orders[0], id: "PED-000006", status: "concluido" },
+    { ...records.orders[0], id: "PED-000007", codigo_fornecedor: "b".repeat(16) }
+  );
+  assert.equal((await request("/api/delivery-orders")).status, 401);
+  const ids = async (character) => (await (await request("/api/delivery-orders", { token: token(character) })).json()).map((item) => item.id);
+  assert.deepEqual(await ids("1"), ["PED-000001", "PED-000006", "PED-000007"]);
+  assert.deepEqual(await ids("2"), ["PED-000001", "PED-000002", "PED-000006", "PED-000007"]);
+  assert.deepEqual(await ids("3"), ["PED-000001", "PED-000006"]);
+  records.users[0].departmentIds = [];
+  assert.deepEqual(await ids("1"), []);
 });
 
 test("solicitador acessa pedidos não enviados somente dos seus departamentos", async (t) => {
