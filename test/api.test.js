@@ -1488,6 +1488,25 @@ test("perfis, escopo do fornecedor e conflitos são aplicados na API", async (t)
   assert.equal((await request("/api/orders/PED-000001/status", { method: "PATCH", token: buyer, body: { status: "concluido", versao: 2 } })).status, 200);
 });
 
+test("liberação de pedido pendente atualiza prazo e status na mesma operação", async (t) => {
+  const { request, token, records } = await setup(t);
+  const created = await (await request("/api/orders", { method: "POST", token: token("1"), body: { ...validOrder, AF: "" } })).json();
+  const path = `/api/orders/${created.id}/status`;
+  const release = { status: "em aberto", versao: 1, AF: "123", data_entrega: "2026-12-24" };
+  assert.equal((await request(path, { method: "PATCH", token: token("1"), body: release })).status, 403);
+  assert.equal((await request(path, { method: "PATCH", token: token("2"), body: { ...release, data_entrega: "2026-02-30" } })).status, 400);
+  assert.equal((await request(path, { method: "PATCH", token: token("2"), body: { ...release, AF: "" } })).status, 400);
+  const unchanged = records.orders.find((order) => order.id === created.id);
+  assert.equal(unchanged.status, "pendente");
+  assert.equal(unchanged.data_entrega, created.data_entrega);
+  assert.equal(unchanged.versao, 1);
+  const opened = await (await request(path, { method: "PATCH", token: token("2"), body: release })).json();
+  assert.equal(opened.status, "em aberto");
+  assert.equal(opened.data_entrega, "2026-12-24");
+  assert.equal(opened.versao, 2);
+  assert.equal((await request(path, { method: "PATCH", token: token("2"), body: { ...release, versao: 2 } })).status, 400);
+});
+
 test("API valida e recalcula os valores enviados", async (t) => {
   const { request, token } = await setup(t);
   const response = await request("/api/orders", { method: "POST", token: token("1"), body: { ...validOrder, total: 9999 } });

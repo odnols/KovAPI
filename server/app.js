@@ -680,9 +680,16 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     res.status(204).end();
   }));
   app.patch("/api/orders/:id/status", authenticate, allow("comprador"), wrap(async (req, res) => {
-    const { status, versao } = req.body || {};
+    const { status, versao, data_entrega } = req.body || {};
     if (!["em aberto", "concluido", "indeferido"].includes(status) || !Number.isSafeInteger(versao) || versao < 1) {
       return res.status(400).json({ error: "Status ou versão inválidos." });
+    }
+    if (data_entrega !== undefined) {
+      const parsed = typeof data_entrega === "string" && /^\d{4}-\d{2}-\d{2}$/.test(data_entrega)
+        ? new Date(`${data_entrega}T00:00:00Z`) : new Date(NaN);
+      if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== data_entrega) {
+        return res.status(400).json({ error: "Prazo inválido." });
+      }
     }
     const filter = { id: req.params.id, versao };
     const updated = await writeOrder(() => transaction(db, async (session) => {
@@ -690,6 +697,9 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       if (!current) return null;
       if (current.origem === "dispensa") throw fail(400, "A dispensa deve ser avaliada nos seus detalhes.");
       if (current.pedidoPai) throw fail(400, "Altere o status dos sub-pedidos individualmente.");
+      if (data_entrega !== undefined && (current.status !== "pendente" || status !== "em aberto")) {
+        throw fail(400, "O prazo só pode ser informado na liberação de um pedido pendente.");
+      }
       const update = { $set: { status }, $inc: { versao: 1 } };
       if (current.status !== status) {
         if (current.status === "pendente" && !["em aberto", "indeferido"].includes(status)) {
@@ -715,9 +725,16 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         const event = status === "indeferido"
           ? `Pedido indeferido por ${actor(req.session)}${current.tenderId ? "; saldo do pregão liberado." : "."}`
           : `Pedido ${status === "concluido" ? "concluído" : current.status === "pendente" ? "liberado" : "reaberto"} por ${actor(req.session)}.`;
-        update.$push = { comentarios: systemComment(event, req.session) };
+        const statusComment = systemComment(event, req.session);
+        update.$push = { comentarios: statusComment };
         if (current.status === "pendente" && status === "em aberto") {
-          update.$set.notificationReleaseEventId = update.$push.comentarios.notificationId;
+          update.$set.notificationReleaseEventId = statusComment.notificationId;
+          if (data_entrega !== undefined) {
+            update.$set.data_entrega = data_entrega;
+            if (current.data_entrega !== data_entrega) {
+              update.$push.comentarios = { $each: [deadlineComment(current.data_entrega, data_entrega, req.session), statusComment] };
+            }
+          }
           if (!current.codigo_compartilhamento) {
             update.$set.codigo_compartilhamento = await generateShareCode(session);
           }
