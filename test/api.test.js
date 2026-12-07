@@ -1024,11 +1024,12 @@ test("notificações mantêm contagem completa e não permitem acompanhar pedido
 
 test("pedidos de pregão exigem quantidades inteiras e agrupam itens por fornecedor", async (t) => {
   const { request, token, records } = await setup(t);
+  records.catalogItems[0].itemType = "material";
   const tender = records.tenders[0];
   const firstItem = tender.items[0];
   const secondCode = "b".repeat(16);
   records.suppliers.push({ id: "supplier2", name: "Outro fornecedor", code: secondCode });
-  records.catalogItems.push({ id: "item2", name: "Outro item", unit: "un", unitId: "unit" });
+  records.catalogItems.push({ id: "item2", name: "Outro item", unit: "un", unitId: "unit", itemType: "material" });
   tender.items.push({
     ...firstItem, id: "item2", itemId: "item2", description: "Outro item", number: 2,
     supplierId: "supplier2", supplierName: "Outro fornecedor", supplierCode: secondCode, price: 4
@@ -1077,6 +1078,72 @@ test("pedidos de pregão exigem quantidades inteiras e agrupam itens por fornece
   assert.deepEqual(parent.desdobros, [12, 34]);
   assert.deepEqual(parent.subPedidosDetalhes.find((child) => child.id === first.id).desdobros, [99]);
   assert.deepEqual(parent.subPedidosDetalhes.find((child) => child.id !== first.id).desdobros, [12, 34]);
+});
+
+test("pedido misto de pregão separa fornecedor e tipo e usa desdobros independentes", async (t) => {
+  const { request, token, records } = await setup(t);
+  const tender = records.tenders[0];
+  const first = tender.items[0];
+  records.catalogItems[0].itemType = "material";
+  records.catalogItems.push(
+    { id: "patrimonio", name: "Mesa", unit: "un", unitId: "unit", itemType: "patrimonio" },
+    { id: "servico", name: "Instalação", unit: "un", unitId: "unit", itemType: "servico" }
+  );
+  tender.items.push(
+    { ...first, id: "patrimonio", itemId: "patrimonio", description: "Mesa", number: 2 },
+    { ...first, id: "servico", itemId: "servico", description: "Instalação", number: 3 }
+  );
+  const body = {
+    data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Pregão", tipo_documento: "OS",
+    tenderId: tender.id, departmentId: departmentC, deliveryLocationId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    novos_comentarios: [], desdobrosAF: [11, 33], desdobrosOS: [22],
+    itens: ["item", "patrimonio", "servico"].map((id) => ({
+      tenderItemId: id, descricao: id, quantidade: 1, quantidade_entregue: 0, valor_unitario: 3
+    }))
+  };
+  const availability = await (await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: token("1") })).json();
+  assert.deepEqual(availability.map((item) => item.itemType), ["material", "patrimonio", "servico"]);
+  for (const invalid of [{ ...body, desdobrosOS: [] }, { ...body, desdobrosAF: [11, 11] }]) {
+    const response = await request("/api/order-groups", { method: "POST", token: token("1"), body: invalid });
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, /Desdobros (?:AF|OS)/);
+  }
+  records.catalogItems[2].itemType = "";
+  const missingType = await request("/api/order-groups", { method: "POST", token: token("1"), body });
+  assert.equal(missingType.status, 400);
+  assert.match((await missingType.json()).error, /Classifique o item/);
+  records.catalogItems[2].itemType = "servico";
+  const response = await request("/api/order-groups", { method: "POST", token: token("1"), body });
+  const created = await response.json();
+  assert.equal(response.status, 201, created.error);
+  assert.equal(created.tipo_documento, "");
+  assert.deepEqual(created.desdobros, [11, 33, 22]);
+  assert.deepEqual(created.subPedidosDetalhes.map((child) =>
+    [child.tipo_documento, child.desdobros, child.itens.map((item) => item.itemType)]), [
+    ["AF", [11, 33], ["material", "patrimonio"]], ["OS", [22], ["servico"]]
+  ]);
+  const child = created.subPedidosDetalhes[0];
+  const edited = await request(`/api/orders/${child.id}`, { method: "PUT", token: token("2"), body: {
+    ...child, novos_comentarios: [], versao: child.versao
+  } });
+  assert.equal(edited.status, 200);
+  assert.deepEqual((await edited.json()).itens.map((item) => item.itemType), ["material", "patrimonio"]);
+  const sharedResponse = await request("/api/order-groups", { method: "POST", token: token("1"),
+    body: { ...body, desdobrosAF: [11], desdobrosOS: [11] } });
+  const shared = await sharedResponse.json();
+  assert.equal(sharedResponse.status, 201, shared.error);
+  assert.deepEqual(shared.desdobros, [11]);
+  const serviceOnlyResponse = await request("/api/order-groups", { method: "POST", token: token("1"),
+    body: { ...body, desdobrosAF: [], itens: body.itens.filter((item) => item.tenderItemId === "servico") } });
+  const serviceOnly = await serviceOnlyResponse.json();
+  assert.equal(serviceOnlyResponse.status, 201, serviceOnly.error);
+  assert.equal(serviceOnly.tipo_documento, "OS");
+  assert.deepEqual(serviceOnly.subPedidosDetalhes.map((entry) => [entry.tipo_documento, entry.desdobros]), [["OS", [22]]]);
+  const legacy = { ...body, desdobrosAF: undefined, desdobrosOS: undefined, desdobros: [99] };
+  const legacyResponse = await request("/api/order-groups", { method: "POST", token: token("1"), body: legacy });
+  const legacyCreated = await legacyResponse.json();
+  assert.equal(legacyResponse.status, 201, legacyCreated.error);
+  assert.ok(legacyCreated.subPedidosDetalhes.every((child) => JSON.stringify(child.desdobros) === "[99]"));
 });
 
 test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isoladas", async (t) => {
@@ -1412,6 +1479,7 @@ test("licitação distingue produtos repetidos e exige vencedor e preço no pedi
 
 test("pregão permite acesso somente aos departamentos vinculados", async (t) => {
   const { request, token, records } = await setup(t);
+  records.catalogItems[0].itemType = "material";
   const buyer = token("2"), requester = token("1"), otherRequester = token("4");
   records.users.push({ username: "bia2", role: "solicitador", departmentIds: [departmentA] });
   records.sessions.push({ username: "bia2", tokenHash: hashToken(otherRequester), expiresAt: new Date(Date.now() + 60000) });

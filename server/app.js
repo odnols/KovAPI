@@ -9,7 +9,7 @@ const { ObjectId } = require("mongodb");
 const crypto = require("node:crypto");
 const { isDeepStrictEqual } = require("node:util");
 const { hashPassword, verifyPassword, hashToken } = require("./auth");
-const { validateOrder, documentCode, recalculateOrder, finalizeOrder } = require("./order");
+const { validateOrder, validateDesdobros, documentCode, recalculateOrder, finalizeOrder } = require("./order");
 const { fail, transaction, validateDepartmentIds, reserveDepartments } = require("./departments");
 const { catalog } = require("./catalog");
 const { mountSuppliers, supplierContactFields } = require("./suppliers");
@@ -642,12 +642,41 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     const created = await transaction(db, async (session) => {
       const tender = await db.collection("tenders").findOne({ id: body.tenderId }, { session });
       if (!tender) throw fail(400, "Licitação não encontrada.");
+      if (req.session.role === "solicitador" && !(req.session.departmentIds || []).includes(body.departmentId)) {
+        throw fail(403, "O departamento não está vinculado à sua conta.");
+      }
+      if (Array.isArray(tender.departmentIds) && tender.departmentIds.length && !tender.departmentIds.includes(body.departmentId)) {
+        throw fail(403, "Este departamento não possui acesso ao pregão.");
+      }
       const groups = new Map();
+      const catalogItems = new Map();
       for (const raw of body.itens) {
         const entry = tender.items.find((candidate) => (candidate.id || candidate.itemId) === raw?.tenderItemId);
         if (!entry || !entry.supplierCode) throw fail(400, "Regularize o vencedor e o preço da licitação antes de usar este item.");
-        if (!groups.has(entry.supplierCode)) groups.set(entry.supplierCode, { name: entry.supplierName, itens: [] });
-        groups.get(entry.supplierCode).itens.push(raw);
+        if (!catalogItems.has(entry.itemId)) {
+          catalogItems.set(entry.itemId, await reserveRecord(db, "catalogItems", { id: entry.itemId }, session));
+        }
+        const itemType = catalogItems.get(entry.itemId)?.itemType;
+        if (!["material", "servico", "patrimonio"].includes(itemType)) {
+          throw fail(400, `Classifique o item "${entry.description}" como material, serviço ou patrimônio no cadastro antes de criar o pedido.`);
+        }
+        const documentType = itemType === "servico" ? "OS" : "AF";
+        const key = JSON.stringify([entry.supplierCode, documentType]);
+        if (!groups.has(key)) groups.set(key, { code: entry.supplierCode, name: entry.supplierName, documentType, itens: [], itemTypes: [] });
+        groups.get(key).itens.push(raw);
+        groups.get(key).itemTypes.push(itemType);
+      }
+      const legacyDesdobros = body.desdobrosAF === undefined && body.desdobrosOS === undefined ? body.desdobros : undefined;
+      const desdobrosByType = {};
+      for (const type of ["AF", "OS"]) {
+        const required = [...groups.values()].some((group) => group.documentType === type);
+        const value = body[`desdobros${type}`] ?? (required ? legacyDesdobros : undefined);
+        if (!required && (value === undefined || (Array.isArray(value) && !value.length))) {
+          desdobrosByType[type] = [];
+          continue;
+        }
+        try { desdobrosByType[type] = validateDesdobros(value); }
+        catch (error) { throw fail(400, `Desdobros ${type}: ${error.message}`); }
       }
       const nextId = async () => {
         const counter = await db.collection("counters").findOneAndUpdate(
@@ -657,13 +686,14 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       };
       const parentId = await nextId();
       const children = [];
-      for (const [code, group] of groups) {
+      for (const group of groups.values()) {
         let validated;
         try {
-          validated = validateOrder({ ...body, AF: "", codigo_fornecedor: code, fornecedor: group.name, itens: group.itens });
+          validated = validateOrder({ ...body, AF: "", tipo_documento: group.documentType, desdobros: desdobrosByType[group.documentType],
+            codigo_fornecedor: group.code, fornecedor: group.name, itens: group.itens });
         } catch (error) { throw fail(400, error.message); }
-        if (!validated.fields.tipo_documento) throw fail(400, "Selecione AF ou OS.");
         const binding = await catalogs.validateOrder(validated.fields, { ...body, itens: group.itens }, req.session, session);
+        validated.fields.itens.forEach((item, index) => { item.itemType = group.itemTypes[index]; });
         children.push({
           id: await nextId(), ...validated.fields, ...binding, status: "pendente", pedidoPaiId: parentId,
           creatorName: creatorLabel(req.session),
@@ -677,7 +707,10 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       const parent = {
         id: parentId, pedidoPai: true, subPedidos: children.map((child) => child.id),
         data: first.data, data_entrega: first.data_entrega, descricao: first.descricao, fornecedor: "", codigo_fornecedor: "",
-        tipo_documento: first.tipo_documento, AF: "", deliveryLocationId: first.deliveryLocationId, desdobros: [...first.desdobros],
+        tipo_documento: new Set(children.map((child) => child.tipo_documento)).size === 1 ? first.tipo_documento : "",
+        AF: "", deliveryLocationId: first.deliveryLocationId,
+        desdobrosAF: desdobrosByType.AF, desdobrosOS: desdobrosByType.OS,
+        desdobros: [...new Set([...desdobrosByType.AF, ...desdobrosByType.OS])],
         departmentId: first.departmentId, departmentName: first.departmentName, tenderName: first.tenderName,
         ...recalculateOrder(itens), status: "pendente",
         creatorName: creatorLabel(req.session),

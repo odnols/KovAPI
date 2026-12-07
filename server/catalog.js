@@ -270,6 +270,7 @@ function catalog(db) {
         throw fail(409, `A quantidade solicitada para ${entry.description} excede ${limited ? "o saldo do departamento" : "o saldo geral da licitação"}.`);
       }
       Object.assign(fields.itens[index], { tenderItemId: itemId, catalogItemId: entry.itemId, descricao: entry.description, unidade: entry.unit });
+      if (old?.itemType) fields.itens[index].itemType = old.itemType;
       const lot = Number.isSafeInteger(old?.lot) && old.lot > 0 ? old.lot : entry.lot;
       const number = Number.isSafeInteger(old?.number) && old.number > 0 ? old.number : entry.number;
       if (Number.isSafeInteger(lot) && lot > 0 && Number.isSafeInteger(number) && number > 0) {
@@ -462,14 +463,14 @@ function catalog(db) {
       const permittedEntries = tender.items.filter((entry) =>
         entry.supplierId && (tender.limitsByDepartment !== true || entry.allocations.some((allocation) => allocation.departmentId === departmentId)));
       const products = await items.find({ id: { $in: permittedEntries.map((entry) => entry.itemId) } },
-        { projection: { _id: 0, id: 1, description: 1 } }).toArray();
-      const descriptions = new Map(products.map((item) => [item.id, item.description]));
+        { projection: { _id: 0, id: 1, description: 1, itemType: 1 } }).toArray();
+      const productsById = new Map(products.map((item) => [item.id, item]));
       res.json(tender.items.flatMap((entry) => {
         const allocation = entry.allocations.find((candidate) => candidate.departmentId === departmentId);
         const itemId = entry.id || entry.itemId;
         const limited = tender.limitsByDepartment === true;
         return entry.supplierId && (!limited || allocation) ? [{ id: itemId, itemId: entry.itemId, description: entry.description,
-          fullDescription: descriptions.get(entry.itemId) || "", unit: entry.unit,
+          fullDescription: productsById.get(entry.itemId)?.description || "", itemType: productsById.get(entry.itemId)?.itemType || "", unit: entry.unit,
           lot: entry.lot, number: entry.number, supplierId: entry.supplierId, supplierName: entry.supplierName,
           supplierCode: entry.supplierCode, price: entry.price, ...(entry.brand ? { brand: entry.brand } : {}),
           available: ((limited ? allocation.limit : entry.total) -
