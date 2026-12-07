@@ -27,10 +27,20 @@ test("código de fornecedor é único e permanece igual sob geração concorrent
   })));
   assert.ok(responses.every((response) => response.status === 200));
   const codes = await Promise.all(responses.map(async (response) => (await response.json()).code));
-  assert.match(codes[0], /^[a-f0-9]{64}$/);
+  assert.match(codes[0], /^(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])[A-Za-z0-9]{10}$/);
   assert.ok(codes.every((code) => code === codes[0]));
   await assert.rejects(db.collection("suppliers").insertOne({ id: "s2", code: "b".repeat(16), shareCode: codes[0] }),
     (error) => error.code === 11000);
+  const old = "f".repeat(64);
+  await db.collection("suppliers").updateOne({ id: "s1" }, { $set: { shareCode: old } });
+  const migrated = await Promise.all(Array.from({ length: 10 }, () => fetch(`${base}/api/orders/PED-1/supplier-share-code`, {
+    method: "POST", headers: { Authorization: `Bearer ${buyer}` }
+  })));
+  assert.ok(migrated.every((response) => response.status === 200));
+  const newCodes = await Promise.all(migrated.map(async (response) => (await response.json()).code));
+  assert.match(newCodes[0], /^(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])[A-Za-z0-9]{10}$/);
+  assert.ok(newCodes.every((code) => code === newCodes[0]));
+  assert.equal(await db.collection("suppliers").countDocuments({ shareCode: old }), 0);
 });
 
 test("exclusão concorrente de fornecedor não deixa pregão sem vínculo", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {

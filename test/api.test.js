@@ -132,6 +132,12 @@ function fakeDatabase() {
         if (!item && options.upsert) { item = { ...query, ...(update.$setOnInsert || {}) }; items.push(item); }
         if (!item) return null;
         checkCodes(item, update.$set?.codigos_documento);
+        if (name === "suppliers" && update.$set?.shareCode && items.some((other) => other !== item && other.shareCode === update.$set.shareCode)) {
+          const error = new Error("duplicate key");
+          error.code = 11000;
+          error.keyPattern = { shareCode: 1 };
+          throw error;
+        }
         if (name === "users" && update.$set?.emailKey && items.some((other) => other !== item && other.emailKey === update.$set.emailKey)) {
           const error = new Error("duplicate key");
           error.code = 11000;
@@ -208,13 +214,13 @@ test("compartilhamento por fornecedor é estável, autorizado e limitado aos ped
     request(`/api/orders/${first.id}/supplier-share-code`, { method: "POST", token: token("2") })));
   assert.ok(calls.every((response) => response.status === 200));
   const codes = await Promise.all(calls.map(async (response) => (await response.json()).code));
-  assert.match(codes[0], /^[a-f0-9]{64}$/);
+  assert.match(codes[0], /^(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])[A-Za-z0-9]{10}$/);
   assert.ok(codes.every((code) => code === codes[0]));
   assert.equal(records.suppliers[0].shareCode, codes[0]);
   const sameSupplier = await request("/api/orders/PED-CONCLUIDO/supplier-share-code", { method: "POST", token: token("3") });
   assert.equal((await sameSupplier.json()).code, codes[0]);
   for (const bearer of [undefined, token("2"), token("3")]) {
-    const response = await request(`/api/orders?code=${codes[0].toUpperCase()}`, { token: bearer });
+    const response = await request(`/api/orders?code=${codes[0]}`, { token: bearer });
     assert.equal(response.status, 200);
     const results = await response.json();
     assert.deepEqual(results.map((order) => order.id).sort(), ["PED-000001", "PED-CONCLUIDO"]);
@@ -222,6 +228,8 @@ test("compartilhamento por fornecedor é estável, autorizado e limitado aos ped
       for (const field of ["comentarios", "cancelamentos", "notificationFollowers", "creatorName"]) {
         assert.equal(Object.hasOwn(result, field), false);
       }
+      const wrongCase = codes[0].replace(/[a-z]/, (letter) => letter.toUpperCase());
+      assert.deepEqual(await (await request(`/api/orders?code=${wrongCase}`, { token: token("2") })).json(), []);
     }
   }
   assert.deepEqual(await (await request(`/api/orders?code=${"f".repeat(64)}`)).json(), []);
@@ -229,6 +237,39 @@ test("compartilhamento por fornecedor é estável, autorizado e limitado aos ped
   assert.deepEqual(legacy.map((order) => order.id).sort(), ["PED-000001", "PED-PAI"]);
   const specific = await (await request(`/api/orders?code=${individual}`)).json();
   assert.deepEqual(specific.map((order) => order.id), ["PED-CONCLUIDO"]);
+});
+
+test("código antigo é substituído atomicamente e seu link deixa de funcionar", async (t) => {
+  const { request, records, token } = await setup(t);
+  records.orders[0].identificado = true;
+  const old = "f".repeat(64);
+  records.suppliers[0].shareCode = old;
+  assert.equal((await (await request(`/api/orders?code=${old}`)).json()).length, 1);
+  const responses = await Promise.all(Array.from({ length: 8 }, () =>
+    request("/api/orders/PED-000001/supplier-share-code", { method: "POST", token: token("2") })));
+  assert.ok(responses.every((response) => response.status === 200));
+  const codes = await Promise.all(responses.map(async (response) => (await response.json()).code));
+  assert.match(codes[0], /^(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])[A-Za-z0-9]{10}$/);
+  assert.ok(codes.every((code) => code === codes[0]));
+  assert.deepEqual(await (await request(`/api/orders?code=${old}`)).json(), []);
+  assert.equal((await (await request(`/api/orders?code=${codes[0]}`)).json()).length, 1);
+});
+
+test("colisão de código entre fornecedores é resolvida com nova geração", async (t) => {
+  const { request, records, token } = await setup(t);
+  records.orders[0].identificado = true;
+  records.suppliers.push({ id: "other", code: "b".repeat(16), shareCode: "Aa0Aa0Aa0A" });
+  const original = crypto.randomInt;
+  const chars = "Aa0Aa0Aa0ABb1Bb1Bb1B";
+  let index = 0;
+  crypto.randomInt = () => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".indexOf(chars[index++]);
+  try {
+    const response = await request("/api/orders/PED-000001/supplier-share-code", { method: "POST", token: token("2") });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).code, "Bb1Bb1Bb1B");
+  } finally {
+    crypto.randomInt = original;
+  }
 });
 
 test("geração exige AF/OS identificada e fornecedor cadastrado", async (t) => {

@@ -19,6 +19,17 @@ const { mountImports } = require("./imports");
 const { eventFields, followKey, participationUpdate, mountNotifications } = require("./notifications");
 const { normalizeEmail, createResetMailer, mountPasswordReset } = require("./password-reset");
 
+const isSupplierShareCode = (code) => typeof code === "string" && /^[A-Za-z0-9]{10}$/.test(code);
+const isLegacySupplierShareCode = (code) => typeof code === "string" && /^[a-f0-9]{64}$/.test(code);
+const generateSupplierShareCode = () => {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  let code;
+  do {
+    code = Array.from({ length: 10 }, () => alphabet[crypto.randomInt(alphabet.length)]).join("");
+  } while (!/[A-Z]/.test(code) || !/[a-z]/.test(code) || !/[0-9]/.test(code));
+  return code;
+};
+
 function createApp(db, origins, trustProxy = 0, options = {}) {
   const app = express();
   app.disable("x-powered-by");
@@ -169,25 +180,27 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       throw fail(400, "A AF/OS precisa ter um fornecedor identificado para gerar o link.");
     }
     const suppliers = db.collection("suppliers");
-    let supplier;
+    let supplier = await suppliers.findOne({ code: order.codigo_fornecedor }, { projection: { _id: 0, shareCode: 1 } });
+    if (!supplier) throw fail(404, "Fornecedor não cadastrado. Regularize o cadastro para gerar o link.");
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (isSupplierShareCode(supplier.shareCode)) return res.json({ code: supplier.shareCode });
+      if (Object.hasOwn(supplier, "shareCode") && !isLegacySupplierShareCode(supplier.shareCode)) {
+        throw fail(409, "Código de compartilhamento do fornecedor inválido. Contate o administrador.");
+      }
       try {
-        supplier = await suppliers.findOneAndUpdate(
-          { code: order.codigo_fornecedor, shareCode: { $exists: false } },
-          { $set: { shareCode: crypto.randomBytes(32).toString("hex") } },
+        const updated = await suppliers.findOneAndUpdate(
+          { code: order.codigo_fornecedor, shareCode: Object.hasOwn(supplier, "shareCode") ? supplier.shareCode : { $exists: false } },
+          { $set: { shareCode: generateSupplierShareCode() } },
           { returnDocument: "after", projection: { _id: 0, shareCode: 1 } }
         );
-        break;
+        if (updated) return res.json({ code: updated.shareCode });
       } catch (error) {
         if (error.code !== 11000 || !error.keyPattern?.shareCode || attempt === 2) throw error;
       }
+      supplier = await suppliers.findOne({ code: order.codigo_fornecedor }, { projection: { _id: 0, shareCode: 1 } });
+      if (!supplier) throw fail(404, "Fornecedor não cadastrado. Regularize o cadastro para gerar o link.");
     }
-    if (!supplier) supplier = await suppliers.findOne({ code: order.codigo_fornecedor }, { projection: { _id: 0, shareCode: 1 } });
-    if (!supplier) throw fail(404, "Fornecedor não cadastrado. Regularize o cadastro para gerar o link.");
-    if (!/^[a-f0-9]{64}$/.test(supplier.shareCode || "")) {
-      throw fail(409, "Código de compartilhamento do fornecedor inválido. Contate o administrador.");
-    }
-    res.json({ code: supplier.shareCode });
+    throw fail(409, "Não foi possível gerar o código de compartilhamento. Tente novamente.");
   }));
   mountNotifications(app, db, authenticate, wrap, orderAccess);
   app.get("/api/me", authenticate, (req, res) => {
@@ -438,12 +451,14 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       filter = { status: { $nin: ["pendente", "indeferido"] }, pedidoPai: { $ne: true } };
       if (req.session.role === "solicitador") filter.departmentId = { $in: req.session.departmentIds };
       if (req.session.role === "fornecedor") Object.assign(filter, orderAccess(req.session));
-    } else if (!req.session || (typeof req.query.code === "string" && /^[a-f0-9]{64}$/i.test(req.query.code))) {
-      if (typeof req.query.code !== "string" || !/^(?:[a-f0-9]{16}|[a-f0-9]{32}|[a-f0-9]{64})$/i.test(req.query.code)) {
+    } else if (!req.session || isSupplierShareCode(req.query.code) ||
+      (typeof req.query.code === "string" && /^[a-f0-9]{64}$/i.test(req.query.code))) {
+      const shortCode = isSupplierShareCode(req.query.code);
+      if (!shortCode && (typeof req.query.code !== "string" || !/^(?:[a-f0-9]{16}|[a-f0-9]{32}|[a-f0-9]{64})$/i.test(req.query.code))) {
         return res.status(400).json({ error: "Informe um código de consulta válido." });
       }
-      const code = req.query.code.toLowerCase();
-      if (code.length === 64) {
+      const code = shortCode ? req.query.code : req.query.code.toLowerCase();
+      if (shortCode || code.length === 64) {
         const supplier = await db.collection("suppliers").findOne({ shareCode: code }, { projection: { _id: 0, code: 1 } });
         if (!supplier) return res.json([]);
         filter = { status: released, pedidoPai: { $ne: true }, codigo_fornecedor: supplier.code };
