@@ -9,7 +9,7 @@ const { ObjectId } = require("mongodb");
 const crypto = require("node:crypto");
 const { isDeepStrictEqual } = require("node:util");
 const { hashPassword, verifyPassword, hashToken } = require("./auth");
-const { validateOrder, documentCode, recalculateOrder } = require("./order");
+const { validateOrder, documentCode, recalculateOrder, finalizeOrder } = require("./order");
 const { fail, transaction, validateDepartmentIds, reserveDepartments } = require("./departments");
 const { catalog } = require("./catalog");
 const { mountSuppliers, supplierContactFields } = require("./suppliers");
@@ -43,6 +43,9 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   const wrap = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
   const orders = db.collection("orders");
   const orderProjection = { _id: 0, notificationFollowers: 0, notificationMuted: 0, notificationFollowStarts: 0, notificationMuteStarts: 0 };
+  const finalizedOrder = (order) => order.status === "concluido" && Array.isArray(order.itens) && order.itens.length
+    ? { ...order, ...finalizeOrder(order.itens) }
+    : order;
   const users = db.collection("users");
   const creatorLabel = (user) => ["comprador", "administrador"].includes(user.role)
     ? "🤖 Sistema" : user.displayName || user.username;
@@ -293,17 +296,20 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     }));
   }));
   app.get("/api/users", authenticate, allow("comprador"), wrap(async (req, res) => {
-    const all = await users.find({}, { projection: { _id: 0, username: 1, displayName: 1, email: 1, role: 1, accountStatus: 1 } }).sort({ username: 1 }).toArray();
-    res.json(all.map(({ username, displayName, email, role, accountStatus }) => ({
-      username, displayName: displayName || username, email: email || "", role, accountStatus: accountStatus || "approved"
+    const all = await users.find({}, { projection: {
+      _id: 0, username: 1, displayName: 1, email: 1, role: 1, accountStatus: 1, departmentIds: 1
+    } }).sort({ username: 1 }).toArray();
+    res.json(all.map(({ username, displayName, email, role, accountStatus, departmentIds }) => ({
+      username, displayName: displayName || username, email: email || "", role,
+      accountStatus: accountStatus || "approved", departmentIds: departmentIds || []
     })));
   }));
   app.patch("/api/users/:username", authenticate, allow("comprador"), wrap(async (req, res) => {
     const body = req.body || {};
     const hasEmail = Object.hasOwn(body, "email");
     const hasRole = Object.hasOwn(body, "role");
-    if (!hasEmail && !hasRole) throw fail(400, "Informe ao menos um campo para atualizar.");
-    if (!hasRole && Object.hasOwn(body, "departmentIds")) throw fail(400, "Informe um perfil para atualizar departamentos.");
+    const hasDepartments = Object.hasOwn(body, "departmentIds");
+    if (!hasEmail && !hasRole && !hasDepartments) throw fail(400, "Informe ao menos um campo para atualizar.");
     const email = hasEmail ? normalizeEmail(body.email) : "";
 
     let updated;
@@ -342,6 +348,10 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
           } else {
             fields.departmentIds = [];
           }
+        } else if (hasDepartments) {
+          if (existing.role !== "solicitador") throw fail(400, "Somente solicitadores podem ter departamentos vinculados.");
+          fields.departmentIds = validateDepartmentIds(body.departmentIds);
+          await reserveDepartments(db, fields.departmentIds, session);
         }
 
         const result = await users.findOneAndUpdate(
@@ -448,9 +458,11 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     let projection = orderProjection;
     if (req.path === "/api/delivery-orders") {
       if (!req.session) return res.status(401).json({ error: "Entre na sua conta para consultar os endereços de entrega." });
-      filter = { status: { $nin: ["pendente", "indeferido"] }, pedidoPai: { $ne: true } };
+      filter = { status: "em aberto", pedidoPai: { $ne: true }, identificado: true,
+        tipo_documento: { $in: ["AF", "OS"] }, AF: { $exists: true, $ne: "" },
+        codigo_documento: { $exists: true, $ne: "" } };
       if (req.session.role === "solicitador") filter.departmentId = { $in: req.session.departmentIds };
-      if (req.session.role === "fornecedor") Object.assign(filter, orderAccess(req.session));
+      if (req.session.role === "fornecedor") filter.codigo_fornecedor = req.session.supplierCode;
     } else if (!req.session || isSupplierShareCode(req.query.code) ||
       (typeof req.query.code === "string" && /^[a-f0-9]{64}$/i.test(req.query.code))) {
       const shortCode = isSupplierShareCode(req.query.code);
@@ -472,7 +484,23 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     } else {
       filter = orderAccess(req.session);
     }
-    const result = await orders.find(filter, { projection }).sort({ id: -1 }).toArray();
+    const result = (await orders.find(filter, { projection }).sort({ id: -1 }).toArray()).map(finalizedOrder);
+    const completionDateFromComments = (comments) => [...(comments || [])].reverse()
+      .find((comment) => typeof comment.texto === "string" && comment.texto.startsWith("Pedido concluído por "))?.data;
+    const legacyCompletionDates = new Map();
+    if (req.query.code) {
+      const missingCompletionIds = result.filter((order) => order.status === "concluido" && !order.completedAt)
+        .map((order) => order.id);
+      if (missingCompletionIds.length) {
+        const legacyOrders = await orders.find({ id: { $in: missingCompletionIds } }, {
+          projection: { _id: 0, id: 1, comentarios: 1 }
+        }).toArray();
+        legacyOrders.forEach((order) => {
+          const date = completionDateFromComments(order.comentarios);
+          if (date) legacyCompletionDates.set(order.id, date);
+        });
+      }
+    }
     const creatorByOrder = new Map();
     const departmentById = new Map();
     if (req.session && !req.query.code && result.length) {
@@ -511,10 +539,12 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     }).toArray() : [];
     const descriptions = new Map(products.map((item) => [item.id, item.description]));
     const parentIds = result.filter((order) => order.pedidoPai).map((order) => order.id);
-    const children = parentIds.length ? await orders.find({ pedidoPaiId: { $in: parentIds } }, {
-      projection: { _id: 0, id: 1, pedidoPaiId: 1, fornecedor: 1, status: 1, total: 1, valor_entregue: 1, valor_aberto: 1, desdobros: 1 }
-    }).sort({ id: 1 }).toArray() : [];
-    const summaryOf = (parentId) => children.filter((child) => child.pedidoPaiId === parentId);
+    const children = parentIds.length ? (await orders.find({ pedidoPaiId: { $in: parentIds } }, {
+      projection: { _id: 0, id: 1, pedidoPaiId: 1, fornecedor: 1, status: 1, total: 1,
+        valor_entregue: 1, valor_aberto: 1, desdobros: 1, itens: 1 }
+    }).sort({ id: 1 }).toArray()).map(finalizedOrder) : [];
+    const summaryOf = (parentId) => children.filter((child) => child.pedidoPaiId === parentId)
+      .map(({ itens, ...child }) => child);
     const groupStatus = (list) => !list.length || list.every((child) => child.status === "pendente") ? "pendente"
       : list.every((child) => child.status === "indeferido") ? "indeferido"
         : list.every((child) => child.status === "concluido") ? "concluido" : "em aberto";
@@ -524,13 +554,15 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       const sum = (field) => Number(list.reduce((total, child) => total + (child[field] || 0), 0).toFixed(2));
       const creatorName = order.creatorName || creatorByOrder.get(order.id);
       const departmentName = order.departmentName || departmentById.get(order.departmentId);
+      const completedAt = order.completedAt || completionDateFromComments(order.comentarios) || legacyCompletionDates.get(order.id);
       const extra = order.pedidoPai ? { subPedidosDetalhes: list, status: groupStatus(list),
         ...(list.length ? { total: sum("total"), valor_entregue: sum("valor_entregue"), valor_aberto: sum("valor_aberto") } : {}) } : {};
       const itens = order.itens?.map((item) => {
         const fullDescription = descriptions.get(item.catalogItemId);
         return fullDescription ? { ...item, fullDescription } : item;
       });
-      return { ...order, ...(itens ? { itens } : {}), ...(creatorName ? { creatorName } : {}), ...(departmentName ? { departmentName } : {}),
+      return { ...order, ...(completedAt ? { completedAt } : {}), ...(itens ? { itens } : {}),
+        ...(creatorName ? { creatorName } : {}), ...(departmentName ? { departmentName } : {}),
         ...extra, deliveryLocation: location ? { name: location.name, description: location.description } : null };
     }));
   }));
@@ -775,6 +807,10 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         throw fail(400, "O prazo só pode ser informado na liberação de um pedido pendente.");
       }
       const update = { $set: { status }, $inc: { versao: 1 } };
+      if (status === "concluido" && Array.isArray(current.itens) && current.itens.length) {
+        try { Object.assign(update.$set, finalizeOrder(current.itens)); }
+        catch (error) { throw fail(409, error.message); }
+      }
       if (current.status !== status) {
         if (current.status === "pendente" && !["em aberto", "indeferido"].includes(status)) {
           throw fail(400, "Libere o pedido como em aberto antes de concluí-lo.");
@@ -801,6 +837,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
           : `Pedido ${status === "concluido" ? "concluído" : current.status === "pendente" ? "liberado" : "reaberto"} por ${actor(req.session)}.`;
         const statusComment = systemComment(event, req.session);
         update.$push = { comentarios: statusComment };
+        if (status === "concluido") update.$set.completedAt = statusComment.data;
+        else if (current.status === "concluido" && status === "em aberto") update.$unset = { completedAt: "" };
         if (current.status === "pendente" && status === "em aberto") {
           update.$set.notificationReleaseEventId = statusComment.notificationId;
           if (data_entrega !== undefined) {

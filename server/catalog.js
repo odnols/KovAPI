@@ -197,6 +197,8 @@ function catalog(db) {
       incompleta: limitsByDepartment && entries.some((entry) => entry.supplierId && !entry.allocations.length) };
   };
   const isIncomplete = (tender) => tender.limitsByDepartment === true && tender.incompleta;
+  const isFailed = (tender, date = today()) => isExpirationDate(tender.expiresOn) && tender.expiresOn <= date &&
+    tender.items.length > 0 && tender.items.every((item) => !item.supplierId);
   const canCreateOrders = (tender) => isExpirationDate(tender.expiresOn) && tender.expiresOn > today() && !isIncomplete(tender);
   const allowedDepartments = (tender) => Array.isArray(tender.departmentIds) && tender.departmentIds.length
     ? tender.departmentIds : null;
@@ -390,14 +392,16 @@ function catalog(db) {
     app.get("/api/tenders/summary", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
       const all = await tenders.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray();
       const requester = req.session.role === "solicitador";
+      const currentDate = today();
       const visible = all.filter((tender) => !requester ||
         matchingTenderDepartments(tender, req.session.departmentIds || []).length);
-      res.json({ today: today(), tenders: visible.map((tender) => {
+      res.json({ today: currentDate, tenders: visible.map((tender) => {
         const permittedDepartments = requester
           ? matchingTenderDepartments(tender, req.session.departmentIds || []) : [];
         return {
         id: tender.id, name: tender.name, ...(tender.number ? { number: tender.number } : {}),
         ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}), ...(isIncomplete(tender) ? { incompleta: true } : {}),
+        fracassado: isFailed(tender, currentDate),
         canCreateOrders: canCreateOrders(tender) && tender.items.some((item) => item.supplierId &&
           (tender.limitsByDepartment === true
             ? item.allocations.some((allocation) => !requester || permittedDepartments.includes(allocation.departmentId))

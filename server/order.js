@@ -42,6 +42,14 @@ function recalculateOrder(items) {
   return { itens: updated, total, valor_entregue, valor_aberto: round(total - valor_entregue) };
 }
 
+function finalizeOrder(items) {
+  const deliveredItems = items.map((item) => ({
+    ...item,
+    quantidade_entregue: item.quantidade - (item.quantidade_cancelada || 0)
+  }));
+  return recalculateOrder(deliveredItems);
+}
+
 function validateOrder(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Pedido inválido.");
   const desdobros = validateDesdobros(input.desdobros);
@@ -110,4 +118,4 @@ function validateOrder(input) {
   };
 }
 
-module.exports = { validateOrder, validateDesdobros, documentCode, recalculateOrder };
+module.exports = { validateOrder, validateDesdobros, documentCode, recalculateOrder, finalizeOrder };

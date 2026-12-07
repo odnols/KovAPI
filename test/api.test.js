@@ -202,7 +202,9 @@ test("compartilhamento por fornecedor é estável, autorizado e limitado aos ped
     notificationFollowers: ["bia"], creatorName: "Privado" });
   const individual = "c".repeat(32);
   records.orders.push(
-    { ...first, id: "PED-CONCLUIDO", status: "concluido", codigo_publico: individual },
+    { ...first, id: "PED-CONCLUIDO", status: "concluido", codigo_publico: individual,
+      itens: [{ codigo: 1, descricao: "Item", quantidade: 5, quantidade_entregue: 2, valor_unitario: 3 }],
+      comentarios: [...first.comentarios, { texto: "Pedido concluído por comprador.", data: "2026-12-01T10:00:00.000Z" }] },
     { ...first, id: "PED-PENDENTE", status: "pendente" },
     { ...first, id: "PED-INDEFERIDO", status: "indeferido" },
     { ...first, id: "PED-PAI", pedidoPai: true },
@@ -224,6 +226,9 @@ test("compartilhamento por fornecedor é estável, autorizado e limitado aos ped
     assert.equal(response.status, 200);
     const results = await response.json();
     assert.deepEqual(results.map((order) => order.id).sort(), ["PED-000001", "PED-CONCLUIDO"]);
+    const completed = results.find((order) => order.id === "PED-CONCLUIDO");
+    assert.equal(completed.completedAt, "2026-12-01T10:00:00.000Z");
+    assert.deepEqual([completed.itens[0].quantidade_entregue, completed.valor_entregue, completed.valor_aberto], [5, 15, 0]);
     for (const result of results) {
       for (const field of ["comentarios", "cancelamentos", "notificationFollowers", "creatorName"]) {
         assert.equal(Object.hasOwn(result, field), false);
@@ -1125,6 +1130,8 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   const approved = await request(`/api/exemptions/${created.id}/decision`, { method: "PATCH", token: token("2"),
     body: { versao: 1, decision: "aprovado" } });
   assert.equal(approved.status, 200);
+  assert.equal((await approved.json()).status, "aprovado");
+  assert.equal(records.orders.find((order) => order.id === created.id).status, "aprovado");
   formalization.versao = 2;
   const first = await request(`/api/exemptions/${created.id}/formalizations`, { method: "POST", token: token("2"),
     body: { ...formalization, desdobros: [999] } });
@@ -1421,6 +1428,7 @@ test("expiração bloqueia novos pedidos a partir do dia e mantém edição dos 
   const summary = await (await request("/api/tenders/summary", { token: requester })).json();
   assert.equal(summary.today, today());
   assert.equal(summary.tenders[0].expiresOn, today());
+  assert.equal(summary.tenders[0].fracassado, false);
   assert.equal((await request("/api/tenders/summary", { token: token("3") })).status, 403);
   assert.equal((await request("/api/tenders", { method: "POST", token: buyer,
     body: { name: "Inválida", expiresOn: "2026-02-30", items: [] } })).status, 400);
@@ -1455,6 +1463,12 @@ test("consulta de itens do pregão mostra todos os fornecedores e desertos sem e
   records.tenders[0].items[0].allocations = [{ departmentId: departmentB, limit: 5000 }];
   assert.equal((await summary(token("1"))).canCreateOrders, false);
   assert.equal((await summary(token("2"))).canCreateOrders, true);
+
+  records.tenders[0].expiresOn = new Date(Date.parse(`${today()}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
+  records.tenders[0].items.forEach((item) => { item.supplierId = ""; });
+  assert.equal((await summary(token("2"))).fracassado, true);
+  records.tenders[0].items[0].supplierId = "supplier";
+  assert.equal((await summary(token("2"))).fracassado, false);
 });
 
 test("importação normaliza unidades no singular e reutiliza unidades cadastradas", async (t) => {
@@ -1531,6 +1545,9 @@ test("consulta de pedidos inclui descrições completas somente dos itens autori
 
 test("consulta por endereço restringe pedidos por perfil e departamento", async (t) => {
   const { request, token, records } = await setup(t);
+  records.orders.forEach((order, index) => Object.assign(order, {
+    identificado: true, tipo_documento: "AF", AF: String(index + 1), codigo_documento: `AF${index + 1}.2026`
+  }));
   records.orders[0].departmentId = departmentC;
   records.orders[1].departmentId = departmentB;
   records.orders.push(
@@ -1538,13 +1555,15 @@ test("consulta por endereço restringe pedidos por perfil e departamento", async
     { ...records.orders[0], id: "PED-000004", status: "indeferido" },
     { ...records.orders[0], id: "PED-000005", pedidoPai: true },
     { ...records.orders[0], id: "PED-000006", status: "concluido" },
-    { ...records.orders[0], id: "PED-000007", codigo_fornecedor: "b".repeat(16) }
+    { ...records.orders[0], id: "PED-000007", codigo_fornecedor: "b".repeat(16) },
+    { ...records.orders[0], id: "PED-000008", identificado: false, AF: "", codigo_documento: "" },
+    { ...records.orders[0], id: "PED-000009", status: "formalizado" }
   );
   assert.equal((await request("/api/delivery-orders")).status, 401);
   const ids = async (character) => (await (await request("/api/delivery-orders", { token: token(character) })).json()).map((item) => item.id);
-  assert.deepEqual(await ids("1"), ["PED-000001", "PED-000006", "PED-000007"]);
-  assert.deepEqual(await ids("2"), ["PED-000001", "PED-000002", "PED-000006", "PED-000007"]);
-  assert.deepEqual(await ids("3"), ["PED-000001", "PED-000006"]);
+  assert.deepEqual(await ids("1"), ["PED-000001", "PED-000007"]);
+  assert.deepEqual(await ids("2"), ["PED-000001", "PED-000002", "PED-000007"]);
+  assert.deepEqual(await ids("3"), ["PED-000001"]);
   records.users[0].departmentIds = [];
   assert.deepEqual(await ids("1"), []);
 });
@@ -1691,6 +1710,24 @@ test("API valida e recalcula os valores enviados", async (t) => {
   assert.equal((await request("/api/orders", { method: "POST", token: token("1"), body: { ...validOrder, data: "2026-02-30" } })).status, 400);
 });
 
+test("finalizar registra como entregues as quantidades não canceladas", async (t) => {
+  const { request, token, records } = await setup(t);
+  const created = await (await request("/api/orders", { method: "POST", token: token("1"), body: validOrder })).json();
+  const path = `/api/orders/${created.id}/status`;
+  const opened = await request(path, { method: "PATCH", token: token("2"),
+    body: { status: "em aberto", versao: 1 } });
+  assert.equal(opened.status, 200);
+
+  const stored = records.orders.find((order) => order.id === created.id);
+  stored.itens[0] = { ...stored.itens[0], quantidade_cancelada: 2, quantidade_devolvida: 1 };
+  const completed = await (await request(path, { method: "PATCH", token: token("2"),
+    body: { status: "concluido", versao: 2 } })).json();
+
+  assert.deepEqual([completed.itens[0].quantidade_entregue, completed.itens[0].quantidade_cancelada,
+    completed.itens[0].quantidade_devolvida], [3, 2, 1]);
+  assert.deepEqual([completed.total, completed.valor_entregue, completed.valor_aberto], [9, 9, 0]);
+});
+
 test("AF ou OS identifica o pedido após mudança de status sem alterar seu id", async (t) => {
   const { request, token, records } = await setup(t);
   const buyer = token("2"), requester = token("1");
@@ -1772,7 +1809,9 @@ test("representante atualiza entregas somente do seu pedido aberto e registra ev
   assert.equal(updated.comentarios.at(-1).categoria, "fornecedor");
   assert.match(updated.comentarios.at(-1).texto, /Item 8, Lote 3: 2 → 4.*Loja Exemplo/);
   assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: { ...payload, versao: 2 } })).status, 409);
-  assert.equal((await request(`${path}/status`, { method: "PATCH", token: buyer, body: { status: "concluido", versao: 3 } })).status, 200);
+  const completed = await (await request(`${path}/status`, { method: "PATCH", token: buyer,
+    body: { status: "concluido", versao: 3 } })).json();
+  assert.deepEqual([completed.itens[0].quantidade_entregue, completed.valor_entregue, completed.valor_aberto], [5, 15, 0]);
   assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: { ...payload, versao: 4 } })).status, 409);
   assert.equal((await request("/api/orders/PED-000002/delivery", { method: "PATCH", token: supplier, body: payload })).status, 409);
 });
@@ -1942,15 +1981,19 @@ test("comentários identificam autor e eventos refletem alterações reais", asy
   const concluded = await (await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "concluido", versao: 5 } })).json();
   assert.match(concluded.comentarios[6].texto, /concluído.*bia/);
+  assert.match(concluded.completedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  const completedAt = concluded.completedAt;
   const repeated = await (await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "concluido", versao: 6 } })).json();
   assert.equal(repeated.comentarios.length, 7);
+  assert.equal(repeated.completedAt, completedAt);
   assert.equal((await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "em aberto", versao: 6 } })).status, 409);
   assert.equal(records.orders.find((order) => order.id === created.id).comentarios.length, 7);
   const reopened = await (await request(`/api/orders/${created.id}/status`, { method: "PATCH", token: buyer,
     body: { status: "em aberto", versao: 7 } })).json();
   assert.match(reopened.comentarios[7].texto, /reaberto/);
+  assert.equal(reopened.completedAt, undefined);
 });
 
 test("login usa senhas verificadas e sessão autenticada", async (t) => {
@@ -2037,6 +2080,14 @@ test("gestão de e-mail protege administradores e invalida links anteriores", as
 test("atualização combinada de usuário salva e-mail e perfil na mesma operação", async (t) => {
   const { request, records, token } = await setup(t);
   const update = (username, body, auth = token("2")) => request(`/api/users/${username}`, { method: "PATCH", token: auth, body });
+
+  const listedUsers = await (await request("/api/users", { token: token("2") })).json();
+  assert.deepEqual(listedUsers.find((user) => user.username === "ana").departmentIds, [departmentC]);
+  const departmentUpdate = await update("ana", { departmentIds: [departmentB] });
+  assert.equal(departmentUpdate.status, 200);
+  assert.deepEqual((await departmentUpdate.json()).departmentIds, [departmentB]);
+  assert.deepEqual(records.users.find((user) => user.username === "ana").departmentIds, [departmentB]);
+  assert.equal((await update("bia", { departmentIds: [departmentA] })).status, 400);
 
   const anaResponse = await update("ana", { email: "ANA@example.test", role: "comprador" });
   assert.equal(anaResponse.status, 200);
