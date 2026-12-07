@@ -39,6 +39,7 @@ async function connectDatabase() {
       db.collection("deliveryLocations").createIndex({ id: 1 }, { unique: true }),
       db.collection("suppliers").createIndex({ id: 1 }, { unique: true }),
       db.collection("suppliers").createIndex({ code: 1 }, { unique: true }),
+      db.collection("suppliers").createIndex({ shareCode: 1 }, { unique: true, sparse: true }),
       db.collection("users").createIndex({ departmentIds: 1 }),
       db.collection("users").createIndex({ supplierCode: 1, role: 1 }),
       db.collection("invoices").createIndex({ orderId: 1 }),

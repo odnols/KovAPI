@@ -40,8 +40,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   mountPasswordReset(app, db, wrap, options.passwordResetMailer === undefined ? createResetMailer() : options.passwordResetMailer);
 
   app.get("/api/departments", wrap(async (req, res) => {
-    const items = await departments.find({}, { projection: { _id: 0, id: 1, name: 1, color: 1 } }).sort({ _id: -1 }).toArray();
-    res.json(items.map(({ id, name, color }) => ({ id, name, color: color || "" })));
+    const items = await departments.find({}, { projection: { _id: 0, id: 1, name: 1, color: 1, defaultDeliveryLocationId: 1 } }).sort({ _id: -1 }).toArray();
+    res.json(items.map(({ id, name, color, defaultDeliveryLocationId }) => ({ id, name, color: color || "", defaultDeliveryLocationId: defaultDeliveryLocationId || "" })));
   }));
   app.post("/api/register", rateLimit({
     windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false,
@@ -162,6 +162,33 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     id: req.params.id,
     ...orderAccess(req.session)
   }, { projection: { _id: 0 } });
+  app.post("/api/orders/:id/supplier-share-code", authenticate, wrap(async (req, res) => {
+    const order = await accessibleOrder(req);
+    if (!order) throw fail(404, "Pedido não encontrado ou acesso não autorizado.");
+    if (!order.identificado || !order.codigo_fornecedor) {
+      throw fail(400, "A AF/OS precisa ter um fornecedor identificado para gerar o link.");
+    }
+    const suppliers = db.collection("suppliers");
+    let supplier;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        supplier = await suppliers.findOneAndUpdate(
+          { code: order.codigo_fornecedor, shareCode: { $exists: false } },
+          { $set: { shareCode: crypto.randomBytes(32).toString("hex") } },
+          { returnDocument: "after", projection: { _id: 0, shareCode: 1 } }
+        );
+        break;
+      } catch (error) {
+        if (error.code !== 11000 || !error.keyPattern?.shareCode || attempt === 2) throw error;
+      }
+    }
+    if (!supplier) supplier = await suppliers.findOne({ code: order.codigo_fornecedor }, { projection: { _id: 0, shareCode: 1 } });
+    if (!supplier) throw fail(404, "Fornecedor não cadastrado. Regularize o cadastro para gerar o link.");
+    if (!/^[a-f0-9]{64}$/.test(supplier.shareCode || "")) {
+      throw fail(409, "Código de compartilhamento do fornecedor inválido. Contate o administrador.");
+    }
+    res.json({ code: supplier.shareCode });
+  }));
   mountNotifications(app, db, authenticate, wrap, orderAccess);
   app.get("/api/me", authenticate, (req, res) => {
     res.json({ username: req.session.username, displayName: req.session.displayName, role: req.session.role, departmentIds: req.session.departmentIds });
@@ -178,30 +205,51 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     if (typeof value !== "string") throw fail(400, "Informe o nome do departamento.");
     const name = value.trim().replace(/\s+/g, " ");
     if (name.length < 2 || name.length > 120) throw fail(400, "O nome deve ter de 2 a 120 caracteres.");
-    const colorValue = typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : "";
+    if (typeof color !== "string" || (color && !["#7a7a7a", "#e6b098", "#37c85b", "#fbff00"].includes(color.toLowerCase()))) {
+      throw fail(400, "Selecione uma das cores disponíveis para o departamento.");
+    }
+    const colorValue = color.toLowerCase();
     return { name, nameKey: name.normalize("NFKC").toLocaleLowerCase("pt-BR"), color: colorValue };
+  };
+  const defaultDepartmentLocation = (value) => {
+    if (typeof value !== "string") throw fail(400, "Selecione um endereço de entrega válido.");
+    return value;
+  };
+  const withDepartmentLocation = async (locationId, action) => {
+    if (!locationId) return action();
+    return transaction(db, async (session) => {
+      if (!await reserveRecord(db, "deliveryLocations", { id: locationId }, session)) {
+        throw fail(400, "Endereço de entrega não encontrado.");
+      }
+      return action(session);
+    });
   };
   app.post("/api/departments", authenticate, allow("comprador"), wrap(async (req, res) => {
     const fields = departmentName(req.body?.name, req.body?.color);
-    const item = { id: crypto.randomUUID(), ...fields, revision: 0 };
-    try { await departments.insertOne(item); }
+    const defaultDeliveryLocationId = defaultDepartmentLocation(req.body?.defaultDeliveryLocationId === undefined ? "" : req.body.defaultDeliveryLocationId);
+    const item = { id: crypto.randomUUID(), ...fields, defaultDeliveryLocationId, revision: 0 };
+    try { await withDepartmentLocation(defaultDeliveryLocationId, (session) => departments.insertOne(item, { session })); }
     catch (error) {
       if (error.code === 11000) return res.status(409).json({ error: "Já existe um departamento com este nome." });
       throw error;
     }
-    res.status(201).json({ id: item.id, name: item.name, color: item.color });
+    res.status(201).json({ id: item.id, name: item.name, color: item.color, defaultDeliveryLocationId: item.defaultDeliveryLocationId });
   }));
   app.patch("/api/departments/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
     const fields = departmentName(req.body?.name, req.body?.color);
+    if (req.body?.defaultDeliveryLocationId !== undefined) {
+      fields.defaultDeliveryLocationId = defaultDepartmentLocation(req.body.defaultDeliveryLocationId);
+    }
     let item;
     try {
-      item = await departments.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { returnDocument: "after" });
+      item = await withDepartmentLocation(fields.defaultDeliveryLocationId, (session) =>
+        departments.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { session, returnDocument: "after" }));
     } catch (error) {
       if (error.code === 11000) return res.status(409).json({ error: "Já existe um departamento com este nome." });
       throw error;
     }
     if (!item) return res.status(404).json({ error: "Departamento não encontrado." });
-    res.json({ id: item.id, name: item.name, color: item.color || "" });
+    res.json({ id: item.id, name: item.name, color: item.color || "", defaultDeliveryLocationId: item.defaultDeliveryLocationId || "" });
   }));
   app.delete("/api/departments/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
     await transaction(db, async (session) => {
@@ -390,14 +438,20 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       filter = { status: { $nin: ["pendente", "indeferido"] }, pedidoPai: { $ne: true } };
       if (req.session.role === "solicitador") filter.departmentId = { $in: req.session.departmentIds };
       if (req.session.role === "fornecedor") Object.assign(filter, orderAccess(req.session));
-    } else if (!req.session) {
-      if (typeof req.query.code !== "string" || !/^(?:[a-f0-9]{16}|[a-f0-9]{32})$/i.test(req.query.code)) {
+    } else if (!req.session || (typeof req.query.code === "string" && /^[a-f0-9]{64}$/i.test(req.query.code))) {
+      if (typeof req.query.code !== "string" || !/^(?:[a-f0-9]{16}|[a-f0-9]{32}|[a-f0-9]{64})$/i.test(req.query.code)) {
         return res.status(400).json({ error: "Informe um código de consulta válido." });
       }
       const code = req.query.code.toLowerCase();
-      filter = code.length === 32
-        ? { status: released, codigo_publico: code }
-        : { status: released, codigo_fornecedor: code, codigo_publico: { $exists: false } };
+      if (code.length === 64) {
+        const supplier = await db.collection("suppliers").findOne({ shareCode: code }, { projection: { _id: 0, code: 1 } });
+        if (!supplier) return res.json([]);
+        filter = { status: released, pedidoPai: { $ne: true }, codigo_fornecedor: supplier.code };
+      } else {
+        filter = code.length === 32
+          ? { status: released, codigo_publico: code }
+          : { status: released, codigo_fornecedor: code, codigo_publico: { $exists: false } };
+      }
       projection = { _id: 0, comentarios: 0, cancelamentos: 0, notificationFollowers: 0, notificationMuted: 0,
         notificationFollowStarts: 0, notificationMuteStarts: 0, creatorName: 0 };
     } else {

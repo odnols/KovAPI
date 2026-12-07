@@ -31,12 +31,29 @@ const abbreviation = (value) => {
   }
   return value.trim().replace(/\s+/g, " ");
 };
+const itemType = (value) => {
+  if (!["material", "servico", "patrimonio"].includes(value)) {
+    throw fail(400, "Selecione material, serviço ou patrimônio para o item.");
+  }
+  return value;
+};
 const description = (value, max = 300, preserveWhitespace = false) => {
   if (typeof value !== "string" || value.trim().length > max) {
     throw fail(400, `Informe uma descrição com até ${max} caracteres.`);
   }
   const trimmed = value.trim();
   return preserveWhitespace ? trimmed : trimmed.replace(/\s+/g, " ");
+};
+const natureEmoji = (value) => {
+  if (typeof value !== "string") throw fail(400, "Informe um emoji válido para a natureza.");
+  const emoji = value.trim();
+  if (!emoji) return "";
+  const segments = [...new Intl.Segmenter("pt-BR", { granularity: "grapheme" }).segment(emoji)];
+  if (emoji.length > 32 || segments.length !== 1 ||
+      !(/\p{Extended_Pictographic}/u.test(emoji) || /^\p{Regional_Indicator}{2}$/u.test(emoji) || /^[#*0-9]\uFE0F?\u20E3$/u.test(emoji))) {
+    throw fail(400, "Informe apenas um emoji válido para a natureza.");
+  }
+  return emoji;
 };
 
 function catalog(db) {
@@ -264,13 +281,15 @@ function catalog(db) {
       res.json(await natures.find({}, { projection: { _id: 0 } }).sort({ name: 1 }).toArray());
     }));
     app.post("/api/item-natures", authenticate, allow("comprador"), wrap(async (req, res) => {
-      const nature = { id: crypto.randomUUID(), name: name(req.body?.name), revision: 0 };
+      const nature = { id: crypto.randomUUID(), name: name(req.body?.name), emoji: natureEmoji(req.body?.emoji === undefined ? "" : req.body.emoji), revision: 0 };
       await natures.insertOne(nature);
       delete nature._id;
       res.status(201).json(nature);
     }));
     app.patch("/api/item-natures/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
-      const nature = await natures.findOneAndUpdate({ id: req.params.id }, { $set: { name: name(req.body?.name) } }, { returnDocument: "after" });
+      const fields = { name: name(req.body?.name) };
+      if (req.body?.emoji !== undefined) fields.emoji = natureEmoji(req.body.emoji);
+      const nature = await natures.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { returnDocument: "after" });
       if (!nature) throw fail(404, "Natureza não encontrada.");
       delete nature._id;
       res.json(nature);
@@ -327,7 +346,7 @@ function catalog(db) {
       const desc = description(req.body?.description || "", 2000, true);
       const natureId = req.body?.natureId === undefined ? "" : req.body.natureId;
       if (typeof natureId !== "string") throw fail(400, "Selecione uma natureza válida.");
-      const item = { id: crypto.randomUUID(), name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name, natureId };
+      const item = { id: crypto.randomUUID(), name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name, natureId, itemType: itemType(req.body?.itemType) };
       await transaction(db, async (session) => {
         if (!await reserveRecord(db, "units", { id: unit.id }, session)) throw fail(400, "Unidade não encontrada.");
         if (natureId) {
@@ -346,7 +365,7 @@ function catalog(db) {
       const desc = description(req.body?.description || "", 2000, true);
       const natureId = req.body?.natureId;
       if (natureId !== undefined && typeof natureId !== "string") throw fail(400, "Selecione uma natureza válida.");
-      const fields = { name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name, ...(natureId !== undefined ? { natureId } : {}) };
+      const fields = { name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name, itemType: itemType(req.body?.itemType), ...(natureId !== undefined ? { natureId } : {}) };
       const item = await transaction(db, async (session) => {
         if (!await reserveRecord(db, "units", { id: unit.id }, session)) throw fail(400, "Unidade não encontrada.");
         if (natureId) {

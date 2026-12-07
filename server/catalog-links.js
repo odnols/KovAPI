@@ -11,6 +11,7 @@ const deletionBlockers = async (db, session) => {
   const tenders = await db.collection("tenders").find({}, options({ id: 1, departmentIds: 1, limitsByDepartment: 1, items: 1 })).toArray();
   const orders = await db.collection("orders").find({}, options({ tenderId: 1, departmentId: 1, deliveryLocationId: 1, codigo_fornecedor: 1, itens: 1 })).toArray();
   const users = await db.collection("users").find({}, options({ departmentIds: 1, role: 1, supplierCode: 1, accountStatus: 1 })).toArray();
+  const departments = await db.collection("departments").find({}, options({ defaultDeliveryLocationId: 1 })).toArray();
   const suppliers = await db.collection("suppliers").find({}, options({ id: 1, code: 1 })).toArray();
   const result = Object.fromEntries(["units", "natures", "items", "locations", "tenders", "departments", "suppliers"]
     .map((key) => [key, Object.create(null)]));
@@ -47,6 +48,9 @@ const deletionBlockers = async (db, session) => {
     if (user.role === "fornecedor" && user.accountStatus !== "rejected") {
       mark("suppliers", supplierByCode.get(user.supplierCode), "Fornecedor vinculado a representantes ou solicitações.");
     }
+    for (const department of departments) {
+      mark("locations", department.defaultDeliveryLocationId, "Local definido como endereço padrão de departamento.");
+    }
   }
   return result;
 };
@@ -59,7 +63,10 @@ const ensureDeletable = async (db, type, id, session) => {
   if (type === "items" && (await linked("tenders", { "items.itemId": id }) || await linked("orders", { "itens.catalogItemId": id }))) {
     reason = "Item vinculado a licitações ou pedidos.";
   }
-  if (type === "locations" && await linked("orders", { deliveryLocationId: id })) reason = "Local vinculado a pedidos.";
+  if (type === "locations") {
+    if (await linked("orders", { deliveryLocationId: id })) reason = "Local vinculado a pedidos.";
+    else if (await linked("departments", { defaultDeliveryLocationId: id })) reason = "Local definido como endereço padrão de departamento.";
+  }
   if (type === "tenders" && await linked("orders", { tenderId: id })) reason = "Licitação vinculada a pedidos.";
   if (type === "suppliers") {
     const supplier = await db.collection("suppliers").findOne({ id }, { session });

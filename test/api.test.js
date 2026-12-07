@@ -189,6 +189,63 @@ const validOrder = {
   novos_comentarios: []
 };
 
+test("compartilhamento por fornecedor é estável, autorizado e limitado aos pedidos públicos", async (t) => {
+  const { request, records, token } = await setup(t);
+  const first = records.orders[0];
+  Object.assign(first, { identificado: true, itens: [], cancelamentos: [{ motivo: "privado" }],
+    notificationFollowers: ["bia"], creatorName: "Privado" });
+  const individual = "c".repeat(32);
+  records.orders.push(
+    { ...first, id: "PED-CONCLUIDO", status: "concluido", codigo_publico: individual },
+    { ...first, id: "PED-PENDENTE", status: "pendente" },
+    { ...first, id: "PED-INDEFERIDO", status: "indeferido" },
+    { ...first, id: "PED-PAI", pedidoPai: true },
+    { ...first, id: "PED-OUTRO", codigo_fornecedor: "b".repeat(16) }
+  );
+  assert.equal((await request(`/api/orders/${first.id}/supplier-share-code`, { method: "POST" })).status, 401);
+  assert.equal((await request("/api/orders/PED-OUTRO/supplier-share-code", { method: "POST", token: token("3") })).status, 404);
+  const calls = await Promise.all(Array.from({ length: 8 }, () =>
+    request(`/api/orders/${first.id}/supplier-share-code`, { method: "POST", token: token("2") })));
+  assert.ok(calls.every((response) => response.status === 200));
+  const codes = await Promise.all(calls.map(async (response) => (await response.json()).code));
+  assert.match(codes[0], /^[a-f0-9]{64}$/);
+  assert.ok(codes.every((code) => code === codes[0]));
+  assert.equal(records.suppliers[0].shareCode, codes[0]);
+  const sameSupplier = await request("/api/orders/PED-CONCLUIDO/supplier-share-code", { method: "POST", token: token("3") });
+  assert.equal((await sameSupplier.json()).code, codes[0]);
+  for (const bearer of [undefined, token("2"), token("3")]) {
+    const response = await request(`/api/orders?code=${codes[0].toUpperCase()}`, { token: bearer });
+    assert.equal(response.status, 200);
+    const results = await response.json();
+    assert.deepEqual(results.map((order) => order.id).sort(), ["PED-000001", "PED-CONCLUIDO"]);
+    for (const result of results) {
+      for (const field of ["comentarios", "cancelamentos", "notificationFollowers", "creatorName"]) {
+        assert.equal(Object.hasOwn(result, field), false);
+      }
+    }
+  }
+  assert.deepEqual(await (await request(`/api/orders?code=${"f".repeat(64)}`)).json(), []);
+  const legacy = await (await request(`/api/orders?code=${"a".repeat(16)}`)).json();
+  assert.deepEqual(legacy.map((order) => order.id).sort(), ["PED-000001", "PED-PAI"]);
+  const specific = await (await request(`/api/orders?code=${individual}`)).json();
+  assert.deepEqual(specific.map((order) => order.id), ["PED-CONCLUIDO"]);
+});
+
+test("geração exige AF/OS identificada e fornecedor cadastrado", async (t) => {
+  const { request, records, token } = await setup(t);
+  const call = (id) => request(`/api/orders/${id}/supplier-share-code`, { method: "POST", token: token("2") });
+  assert.equal((await call("PED-000001")).status, 400);
+  Object.assign(records.orders[1], { identificado: true });
+  const missing = await call("PED-000002");
+  assert.equal(missing.status, 404);
+  assert.match((await missing.json()).error, /Fornecedor não cadastrado/);
+  records.orders[0].identificado = true;
+  records.suppliers[0].shareCode = null;
+  const invalid = await call("PED-000001");
+  assert.equal(invalid.status, 409);
+  assert.match((await invalid.json()).error, /inválido/);
+});
+
 test("desdobros são obrigatórios e estritos na criação e edição, inclusive de pedidos antigos", async (t) => {
   const { request, records, token } = await setup(t);
   const invalid = [undefined, null, [], "1", [0], [-1], [1.5], ["1"], [true], [null], [1, 1], [Number.MAX_SAFE_INTEGER + 1]];
@@ -522,7 +579,7 @@ test("descrições longas de pregão são importadas e disponibilizadas com nome
 
 test("cadastro manual e importação de itens respeitam limites de nome e descrição", async (t) => {
   const { request, token } = await setup(t);
-  const item = { name: "N".repeat(100), abbreviation: "Nome", unitId: "unit", description: `${"D".repeat(999)}\n${"D".repeat(1000)}` };
+  const item = { name: "N".repeat(100), abbreviation: "Nome", unitId: "unit", itemType: "material", description: `${"D".repeat(999)}\n${"D".repeat(1000)}` };
   const create = (body) => request("/api/catalog-items", { method: "POST", token: token("1"), body });
   let response = await create(item);
   assert.equal(response.status, 201);
@@ -539,6 +596,28 @@ test("cadastro manual e importação de itens respeitam limites de nome e descri
   assert.equal((await importItems({ ...record, description: record.description + "D" })).status, 400);
 });
 
+test("classificação é obrigatória no cadastro manual e ao editar itens antigos", async (t) => {
+  const { request, token } = await setup(t);
+  const buyer = token("2");
+  const body = { name: "Produto", abbreviation: "Produto", unitId: "unit", description: "" };
+  const create = (item) => request("/api/catalog-items", { method: "POST", token: buyer, body: item });
+  for (const itemType of [undefined, "", "outro", null]) {
+    assert.equal((await create({ ...body, itemType })).status, 400);
+  }
+  for (const itemType of ["material", "servico", "patrimonio"]) {
+    const response = await create({ ...body, itemType });
+    assert.equal(response.status, 201);
+    assert.equal((await response.json()).itemType, itemType);
+  }
+  const update = (item) => request("/api/catalog-items/item", { method: "PATCH", token: buyer, body: item });
+  assert.equal((await update(body)).status, 400);
+  const response = await update({ ...body, itemType: "servico" });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).itemType, "servico");
+  const items = await (await request("/api/catalog-items", { token: buyer })).json();
+  assert.equal(items.find((item) => item.id === "item").itemType, "servico");
+});
+
 test("naturezas são opcionais, editáveis e protegidas enquanto vinculadas a itens", async (t) => {
   const { request, token } = await setup(t);
   const buyer = token("2");
@@ -546,7 +625,7 @@ test("naturezas são opcionais, editáveis e protegidas enquanto vinculadas a it
   let response = await request("/api/item-natures", { method: "POST", token: buyer, body: { name: "Materiais de expediente" } });
   assert.equal(response.status, 201);
   const nature = await response.json();
-  const item = { name: "Papel", abbreviation: "PAP", unitId: "unit", description: "", natureId: nature.id };
+  const item = { name: "Papel", abbreviation: "PAP", unitId: "unit", description: "", natureId: nature.id, itemType: "material" };
   response = await request("/api/catalog-items", { method: "POST", token: buyer, body: item });
   assert.equal(response.status, 201);
   const saved = await response.json();
@@ -564,6 +643,30 @@ test("naturezas são opcionais, editáveis e protegidas enquanto vinculadas a it
   assert.equal((await request("/api/catalog-items", { method: "POST", token: buyer, body: { ...item, natureId: nature.id } })).status, 400);
   assert.equal((await request("/api/catalog-items", { method: "POST", token: buyer, body: { ...item, natureId: null } })).status, 400);
   assert.equal((await request("/api/catalog-items", { method: "POST", token: buyer, body: legacyItem })).status, 201);
+});
+
+test("emoji da natureza é opcional, persistido e validado", async (t) => {
+  const { request, token } = await setup(t);
+  const buyer = token("2");
+  let response = await request("/api/item-natures", { method: "POST", token: buyer, body: { name: "Consumo", emoji: "📦" } });
+  assert.equal(response.status, 201);
+  const nature = await response.json();
+  assert.equal(nature.emoji, "📦");
+  assert.equal((await (await request("/api/item-natures", { token: buyer })).json())[0].emoji, "📦");
+  const update = (body) => request(`/api/item-natures/${nature.id}`, { method: "PATCH", token: buyer, body });
+  response = await update({ name: "Materiais" });
+  assert.equal((await response.json()).emoji, "📦");
+  response = await update({ name: "Materiais", emoji: "👩‍🔬" });
+  assert.equal((await response.json()).emoji, "👩‍🔬");
+  response = await update({ name: "Materiais", emoji: "🇧🇷" });
+  assert.equal((await response.json()).emoji, "🇧🇷");
+  for (const emoji of ["texto", "📦📦", null]) {
+    assert.equal((await update({ name: "Materiais", emoji })).status, 400);
+  }
+  response = await update({ name: "Materiais", emoji: "" });
+  assert.equal((await response.json()).emoji, "");
+  response = await request("/api/item-natures", { method: "POST", token: buyer, body: { name: "Antiga" } });
+  assert.equal((await response.json()).emoji, "");
 });
 
 test("vínculos impedem exclusões e a API informa os motivos em todos os cadastros", async (t) => {
@@ -1050,7 +1153,7 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   assert.deepEqual(records.orders.filter((order) => order.dispensaId === legacy.id).map((order) => order.desdobros),
     [[7, Number.MAX_SAFE_INTEGER], [7, Number.MAX_SAFE_INTEGER]]);
   const item = await request("/api/catalog-items", { method: "POST", token: token("1"), body: {
-    name: "Produto novo", abbreviation: "Produto novo", unitId: "unit", description: "Descrição"
+    name: "Produto novo", abbreviation: "Produto novo", unitId: "unit", description: "Descrição", itemType: "material"
   } });
   assert.equal(item.status, 201);
   input.departmentId = departmentB;
@@ -2013,6 +2116,32 @@ test("cadastro recusado não pode entrar e contas antigas continuam acessíveis"
   records.sessions.push({ username: registration.username, tokenHash: hashToken(token("5")), expiresAt: new Date(Date.now() + 60000) });
   assert.equal((await request("/api/me", { token: token("5") })).status, 401);
   assert.equal((await request("/api/me", { token: token("1") })).status, 200);
+});
+
+test("departamentos validam endereço padrão e impedem a exclusão de locais vinculados", async (t) => {
+  const { request, token } = await setup(t);
+  const buyer = token("2");
+  const locationId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const post = (body) => request("/api/departments", { method: "POST", token: buyer, body });
+  assert.equal((await post({ name: "Setor", color: "#123456" })).status, 400);
+  assert.equal((await post({ name: "Setor", color: "#7a7a7a", defaultDeliveryLocationId: "inexistente" })).status, 400);
+  assert.equal((await post({ name: "Setor", color: "#7a7a7a", defaultDeliveryLocationId: null })).status, 400);
+  const created = await post({ name: "Setor", color: "#e6b098", defaultDeliveryLocationId: locationId });
+  assert.equal(created.status, 201);
+  const department = await created.json();
+  assert.equal(department.defaultDeliveryLocationId, locationId);
+  const listed = await (await request("/api/departments")).json();
+  assert.equal(listed.find((entry) => entry.id === department.id).defaultDeliveryLocationId, locationId);
+  const blockers = await (await request("/api/catalog/deletion-blockers", { token: buyer })).json();
+  assert.match(blockers.locations[locationId], /padrão/);
+  assert.equal((await request(`/api/delivery-locations/${locationId}`, { method: "DELETE", token: buyer })).status, 409);
+  const patch = (body) => request(`/api/departments/${department.id}`, { method: "PATCH", token: buyer, body });
+  assert.equal((await patch({ name: "Setor", color: "#37c85b", defaultDeliveryLocationId: "inexistente" })).status, 400);
+  const preserved = await patch({ name: "Setor", color: "#37c85b" });
+  assert.equal((await preserved.json()).defaultDeliveryLocationId, locationId);
+  const cleared = await patch({ name: "Setor", color: "#fbff00", defaultDeliveryLocationId: "" });
+  assert.equal((await cleared.json()).defaultDeliveryLocationId, "");
+  assert.equal((await request(`/api/delivery-locations/${locationId}`, { method: "DELETE", token: buyer })).status, 204);
 });
 
 test("departamentos são gerenciados por compradores e vinculados na aprovação", async (t) => {
