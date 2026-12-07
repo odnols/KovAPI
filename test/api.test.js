@@ -1083,13 +1083,14 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   const { request, token, records } = await setup(t);
   const location = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
   records.deliveryLocations.push({ id: location, name: "Almoxarifado" });
-  records.catalogItems.push({ id: "item2", name: "Outro", unit: "un", unitId: "unit" });
+  records.catalogItems[0].itemType = "material";
+  records.catalogItems.push({ id: "item2", name: "Outro", unit: "un", unitId: "unit", itemType: "material" });
   records.suppliers.push({ id: "supplier2", name: "Outro fornecedor", code: "b".repeat(16) });
   records.users.push({ username: "outro", role: "solicitador", departmentIds: [departmentA] });
   records.sessions.push({ username: "outro", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
   const input = {
-    data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa", departmentId: departmentC,
-    deliveryLocationId: location, novos_comentarios: [], desdobros: [12, 34],
+    data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa", titulo: "Aquisição de materiais",
+    departmentId: departmentC, deliveryLocationId: location, novos_comentarios: [], desdobros: [12, 34],
     itens: ["item", "item2"].map((id, index) => ({ catalogItemId: id, descricao: "Item",
       lote: `Lote ${index + 1}`, numero: String(index + 1),
       quantidade: 2, quantidade_entregue: 0, valor_unitario: 3 }))
@@ -1115,7 +1116,10 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   assert.equal(createdResponse.status, 201);
   const created = await createdResponse.json();
   assert.equal(created.status, "pendente");
+  assert.equal(created.titulo, "Aquisição de materiais");
   assert.deepEqual(created.desdobros, [12, 34]);
+  assert.deepEqual(created.desdobrosAF, [12, 34]);
+  assert.deepEqual(created.desdobrosOS, []);
   assert.equal(created.creatorName, "Ana Exemplo");
   assert.deepEqual(created.itens.map(({ lote, numero }) => [lote, numero]), [["Lote 1", "1"], ["Lote 2", "2"]]);
   assert.equal((await request(`/api/exemptions/${created.id}/documents`, { token: token("4") })).status, 404);
@@ -1157,6 +1161,11 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   assert.equal(second.status, 201);
   assert.deepEqual((await second.json()).desdobros, [12, 34]);
   assert.equal(records.orders.find((order) => order.id === created.id).status, "formalizado");
+  const updatedTitle = await request(`/api/exemptions/${created.id}/title`, { method: "PATCH", token: token("2"),
+    body: { versao: 4, titulo: "Contratação atualizada" } });
+  assert.equal(updatedTitle.status, 200);
+  assert.equal((await updatedTitle.json()).titulo, "Contratação atualizada");
+  assert.equal(records.orders.find((order) => order.id === child.id).titulo, "Contratação atualizada");
   const supplierOrders = await (await request("/api/orders", { token: token("3") })).json();
   assert.ok(supplierOrders.some((order) => order.id === child.id));
   assert.ok(!supplierOrders.some((order) => order.id === created.id || order.fornecedor === "Outro fornecedor"));
@@ -1179,6 +1188,8 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   assert.equal((await request(`/api/exemptions/${legacy.id}/decision`, { method: "PATCH", token: token("2"),
     body: { versao: 1, decision: "aprovado" } })).status, 200);
   const legacyRecord = records.orders.find((order) => order.id === legacy.id);
+  delete legacyRecord.desdobrosAF;
+  delete legacyRecord.desdobrosOS;
   for (const desdobros of [undefined, null, [], "1", [0], [-1], [1.5], ["1"], [true], [null], [1, 1], [Number.MAX_SAFE_INTEGER + 1]]) {
     const invalid = await request(`/api/exemptions/${legacy.id}/formalizations`, { method: "POST", token: token("2"),
       body: { ...formalization, versao: 2, AF: "101", desdobros } });
@@ -1207,6 +1218,81 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   input.departmentId = departmentB;
   assert.equal((await request("/api/exemptions", { method: "POST", token: token("2"), body: form() })).status, 201);
   assert.equal((await request(`/api/departments/${departmentB}`, { method: "DELETE", token: token("2") })).status, 409);
+});
+
+test("dispensa mista gera AF e OS com desdobros próprios e permite editar AF finalizada", async (t) => {
+  const { request, token, records } = await setup(t);
+  const location = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  records.catalogItems[0].itemType = "material";
+  records.catalogItems.push({ id: "service", name: "Diária", unit: "un", unitId: "unit", itemType: "servico" });
+  records.suppliers.push({ id: "supplier2", name: "Prestador", code: "b".repeat(16) });
+  const input = {
+    data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa", titulo: "Contratação mista",
+    departmentId: departmentC, deliveryLocationId: location, novos_comentarios: [],
+    desdobrosAF: [11], desdobrosOS: [22],
+    itens: [
+      { catalogItemId: "item", descricao: "Papel", quantidade: 2, quantidade_entregue: 0, valor_unitario: 3 },
+      { catalogItemId: "service", descricao: "Diária", quantidade: 1, quantidade_entregue: 0, valor_unitario: 10 }
+    ]
+  };
+  const makeForm = (order) => {
+    const form = new FormData();
+    form.append("order", JSON.stringify(order));
+    for (const kind of ["termo", "reserva", "demanda"]) {
+      form.append(kind, new Blob(["%PDF-1.4 teste"]), `${kind}.pdf`);
+    }
+    return form;
+  };
+  assert.equal((await request("/api/exemptions", { method: "POST", token: token("1"),
+    body: makeForm({ ...input, desdobrosOS: [] }) })).status, 400);
+  const form = makeForm(input);
+  const created = await (await request("/api/exemptions", { method: "POST", token: token("1"), body: form })).json();
+  assert.deepEqual([created.desdobrosAF, created.desdobrosOS], [[11], [22]]);
+  assert.equal((await request(`/api/exemptions/${created.id}/decision`, { method: "PATCH", token: token("2"),
+    body: { versao: 1, decision: "aprovado" } })).status, 200);
+  const result = await request(`/api/exemptions/${created.id}/formalizations`, { method: "POST", token: token("2"), body: {
+    versao: 2, formalizacoes: [
+      { supplierId: "supplier", numero: "301", itens: [{ codigo: 1, preco: 4 }] },
+      { supplierId: "supplier2", numero: "302", itens: [{ codigo: 2, preco: 12 }] }
+    ]
+  } });
+  assert.equal(result.status, 201);
+  const { children } = await result.json();
+  assert.deepEqual(children.map(({ tipo_documento, AF, fornecedor, desdobros }) =>
+    [tipo_documento, AF, fornecedor, desdobros]), [
+    ["AF", "301", "Loja", [11]],
+    ["OS", "302", "Prestador", [22]]
+  ]);
+  assert.equal(children[0].itens[0].itemType, "material");
+  assert.equal(children[1].itens[0].itemType, "servico");
+
+  const child = children[0];
+  const path = `/api/orders/${child.id}`;
+  const completed = await (await request(`${path}/status`, { method: "PATCH", token: token("2"),
+    body: { status: "concluido", versao: child.versao } })).json();
+  const edited = await request(path, { method: "PUT", token: token("2"), body: {
+    versao: completed.versao, data: child.data, data_entrega: child.data_entrega,
+    descricao: "Papel revisado", fornecedor: child.fornecedor, codigo_fornecedor: child.codigo_fornecedor,
+    AF: "303", tipo_documento: "AF", deliveryLocationId: location, desdobros: [11],
+    itens: [{ descricao: "Papel revisado", quantidade: 2, quantidade_entregue: 2, valor_unitario: 8 }],
+    novos_comentarios: []
+  } });
+  assert.equal(edited.status, 200);
+  const updatedChild = await edited.json();
+  assert.equal(updatedChild.status, "concluido");
+  assert.equal(updatedChild.completedAt, completed.completedAt);
+  assert.equal(updatedChild.AF, "303");
+  assert.deepEqual([updatedChild.total, updatedChild.valor_entregue, updatedChild.valor_aberto], [16, 16, 0]);
+  const updatedParent = records.orders.find((order) => order.id === created.id);
+  assert.equal(updatedParent.itens[0].formalizacaoIdentificador, "2026-AF-303");
+  assert.equal(updatedParent.itens[0].finalPrice, 8);
+  assert.equal(updatedParent.itens[0].descricao, "Papel revisado");
+  const title = await request(`/api/exemptions/${child.id}/title`, { method: "PATCH", token: token("2"),
+    body: { versao: updatedChild.versao, titulo: "Título corrigido pelo documento" } });
+  assert.equal(title.status, 200);
+  assert.equal(records.orders.find((order) => order.id === created.id).titulo, "Título corrigido pelo documento");
+  assert.ok(records.orders.filter((order) => order.dispensaId === created.id)
+    .every((order) => order.titulo === "Título corrigido pelo documento"));
 });
 
 test("fornecedor cadastrado associa representantes somente após aprovação", async (t) => {

@@ -34,6 +34,8 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
     let input;
     try { input = JSON.parse(req.body.order); }
     catch { throw fail(400, "Dados da dispensa inválidos."); }
+    const title = typeof input?.titulo === "string" ? input.titulo.trim() : "";
+    if (!title || title.length > 180) throw fail(400, "Informe o título da contratação com até 180 caracteres.");
     const files = types.map((type) => {
       const file = req.files?.[type]?.[0];
       if (!file || !/\.pdf$/i.test(file.originalname) || file.buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
@@ -45,9 +47,13 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
         (req.session.role === "solicitador" && !req.session.departmentIds.includes(input.departmentId))) {
       throw fail(403, "Selecione um departamento vinculado à sua conta.");
     }
+    const combinedDesdobros = input.desdobros ?? [
+      ...(Array.isArray(input.desdobrosAF) ? input.desdobrosAF : []),
+      ...(Array.isArray(input.desdobrosOS) ? input.desdobrosOS : [])
+    ];
     let validated;
     try {
-      validated = validateOrder({ ...input, fornecedor: "Dispensa", codigo_fornecedor: "0".repeat(16),
+      validated = validateOrder({ ...input, desdobros: combinedDesdobros, fornecedor: "Dispensa", codigo_fornecedor: "0".repeat(16),
         tipo_documento: "", AF: "", novos_comentarios: input.novos_comentarios || [] });
     } catch (error) { throw fail(400, error.message); }
     const created = await transaction(db, async (session) => {
@@ -74,11 +80,27 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
             Math.abs(item.valor_unitario * 100 - Math.round(item.valor_unitario * 100)) > 1e-6) {
           throw fail(400, "A quantidade entregue deve ser zero e os preços devem ter até duas casas decimais.");
         }
-        Object.assign(item, { catalogItemId: catalogItem.id, descricao: catalogItem.name, unidade: catalogItem.unit,
+        if (!["material", "servico", "patrimonio"].includes(catalogItem.itemType)) {
+          throw fail(400, "Um item do catálogo não possui um tipo válido.");
+        }
+        Object.assign(item, { catalogItemId: catalogItem.id, itemType: catalogItem.itemType,
+          descricao: catalogItem.name, unidade: catalogItem.unit,
           ...(lot === undefined ? {} : { lote: lot }), ...(number === undefined ? {} : { numero: number }) });
       }
+      const needsAF = validated.fields.itens.some((item) => item.itemType !== "servico");
+      const needsOS = validated.fields.itens.some((item) => item.itemType === "servico");
+      const readDesdobros = (value, required) => {
+        if (!required && (value === undefined || (Array.isArray(value) && value.length === 0))) return [];
+        try { return validateDesdobros(value); }
+        catch (error) { throw fail(400, error.message); }
+      };
+      const hasBothDocumentTypes = needsAF && needsOS;
+      const desdobrosAF = readDesdobros(input.desdobrosAF ?? (!hasBothDocumentTypes ? input.desdobros : undefined), needsAF);
+      const desdobrosOS = readDesdobros(input.desdobrosOS ?? (!hasBothDocumentTypes ? input.desdobros : undefined), needsOS);
       const record = {
-        ...validated.fields, ...recalculateOrder(validated.fields.itens), id: await counter(session),
+        ...validated.fields, titulo: title, desdobrosAF, desdobrosOS,
+        desdobros: [...new Set([...desdobrosAF, ...desdobrosOS])],
+        ...recalculateOrder(validated.fields.itens), id: await counter(session),
         origem: "dispensa", departmentId: department.id, departmentName: department.name,
         creatorName: creatorLabel(req.session),
         fornecedor: "", codigo_fornecedor: "", status: "pendente", versao: 1, notificationFollowers: [req.session.username],
@@ -125,79 +147,174 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
     if (!result) throw fail(409, "Dispensa já avaliada ou alterada. Atualize a página.");
     res.json(result);
   }));
-  app.post("/api/exemptions/:id/formalizations", authenticate, allow("comprador"), wrap(async (req, res) => {
-    const { versao, supplierId, itens, tipo_documento, AF } = req.body || {};
-    if (!Number.isSafeInteger(versao) || versao < 1 || typeof supplierId !== "string" ||
-        !Array.isArray(itens) || !itens.length || itens.length > 500 || !["AF", "OS"].includes(tipo_documento) ||
-        typeof AF !== "string" || !/^\d{1,80}$/.test(AF)) throw fail(400, "Informe fornecedor, itens e número da AF/OS.");
-    const seen = new Set();
-    for (const item of itens) {
-      if (!Number.isSafeInteger(item?.codigo) || seen.has(item.codigo) || typeof item.preco !== "number" ||
-          !Number.isFinite(item.preco) || item.preco < 0 || item.preco > 1e9 ||
-          Math.abs(item.preco * 100 - Math.round(item.preco * 100)) > 1e-6) throw fail(400, "Itens ou preços finais inválidos.");
-      seen.add(item.codigo);
+  app.patch("/api/exemptions/:id/title", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const { versao, titulo } = req.body || {};
+    const title = typeof titulo === "string" ? titulo.trim() : "";
+    if (!Number.isSafeInteger(versao) || versao < 1 || !title || title.length > 180) {
+      throw fail(400, "Informe um título válido com até 180 caracteres e a versão atual.");
     }
-    let result;
+    const updated = await transaction(db, async (session) => {
+      const target = await orders.findOne({ id: req.params.id, versao }, { session });
+      if (!target || (target.origem !== "dispensa" && typeof target.dispensaId !== "string")) {
+        throw fail(409, "Pedido alterado ou não vinculado a uma dispensa. Atualize a página.");
+      }
+      const parentId = target.origem === "dispensa" ? target.id : target.dispensaId;
+      const parent = await orders.findOne({ id: parentId, origem: "dispensa" }, { session });
+      if (!parent) throw fail(409, "Dispensa vinculada não encontrada. Atualize a página.");
+      const result = await orders.updateOne({ id: parent.id, versao: parent.versao, origem: "dispensa" }, {
+        $set: { titulo: title }, $inc: { versao: 1 },
+        $push: { comentarios: systemComment(`Título da contratação atualizado por ${req.session.displayName}.`, req.session) }
+      }, { session });
+      if (!result.matchedCount) throw fail(409, "Dispensa alterada. Atualize a página.");
+      const children = await orders.find({ dispensaId: parent.id }, { session }).toArray();
+      for (const child of children) {
+        const childUpdate = await orders.updateOne({ id: child.id, versao: child.versao },
+          { $set: { titulo: title }, $inc: { versao: 1 } }, { session });
+        if (!childUpdate.matchedCount) throw fail(409, "Um pedido vinculado foi alterado. Atualize a página.");
+      }
+      return orders.findOne({ id: target.id }, { session, projection: orderProjection });
+    });
+    res.json(updated);
+  }));
+  app.post("/api/exemptions/:id/formalizations", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const { versao } = req.body || {};
+    const legacyContract = !Array.isArray(req.body?.formalizacoes);
+    const formalizations = legacyContract ? [req.body || {}] : req.body.formalizacoes.map((entry) =>
+      entry && typeof entry === "object" && !Array.isArray(entry) ? { ...entry, AF: entry.numero } : entry);
+    if (!Number.isSafeInteger(versao) || versao < 1 || !formalizations.length || formalizations.length > 2) {
+      throw fail(400, "Informe uma ou duas formalizações e a versão atual da dispensa.");
+    }
+    const seen = new Set();
+    for (const formalization of formalizations) {
+      if (typeof formalization?.supplierId !== "string" || !formalization.supplierId ||
+          typeof formalization.AF !== "string" || !/^\d{1,80}$/.test(formalization.AF) ||
+          !Array.isArray(formalization.itens) || !formalization.itens.length || formalization.itens.length > 500) {
+        throw fail(400, "Informe fornecedor, itens e número da AF/OS para cada documento.");
+      }
+      for (const item of formalization.itens) {
+        if (!Number.isSafeInteger(item?.codigo) || seen.has(item.codigo) || typeof item.preco !== "number" ||
+            !Number.isFinite(item.preco) || item.preco < 0 || item.preco > 1e9 ||
+            Math.abs(item.preco * 100 - Math.round(item.preco * 100)) > 1e-6) {
+          throw fail(400, "Itens ou preços finais inválidos.");
+        }
+        seen.add(item.codigo);
+      }
+    }
+    let children;
     try {
-      result = await transaction(db, async (session) => {
+      children = await transaction(db, async (session) => {
         const parent = await orders.findOne({ id: req.params.id, origem: "dispensa", status: "aprovado", versao }, { session });
         if (!parent) throw fail(409, "Dispensa não aprovada ou alterada. Atualize a página.");
-        const missingDesdobros = parent.desdobros === undefined;
-        let desdobros;
-        try { desdobros = missingDesdobros ? validateDesdobros(req.body.desdobros) : [...parent.desdobros]; }
-        catch (error) { throw fail(400, error.message); }
-        const supplier = await reserveRecord(db, "suppliers", { id: supplierId }, session);
-        if (!supplier) throw fail(400, "Fornecedor não encontrado.");
-        const selected = itens.map((entry) => {
-          const item = parent.itens.find((candidate) => candidate.codigo === entry.codigo);
-          if (!item || item.formalizacaoId) throw fail(409, "Um item já foi formalizado ou não existe.");
-          return { ...item, valor_unitario: entry.preco };
-        });
-        const code = documentCode(tipo_documento, AF, parent.data);
-        const id = await counter(session);
-        const releaseComment = systemComment(`AF/OS gerada por ${req.session.displayName}.`, req.session);
-        const child = {
-          id, data: parent.data, data_entrega: parent.data_entrega, descricao: parent.descricao,
-          desdobros: [...desdobros],
-          departmentId: parent.departmentId, departmentName: parent.departmentName, deliveryLocationId: parent.deliveryLocationId,
-          ...(parent.creatorName ? { creatorName: parent.creatorName } : {}),
-          fornecedor: supplier.name, codigo_fornecedor: supplier.code, codigo_publico: crypto.randomBytes(16).toString("hex"),
-          tipo_documento, AF, identificado: true, codigo_documento: code, codigos_documento: [code],
-          ...recalculateOrder(selected), status: "em aberto", versao: 1, dispensaId: parent.id,
-          notificationReleaseEventId: releaseComment.notificationId,
-          notificationFollowers: [...new Set([...(parent.notificationFollowers || []), req.session.username])],
-          notificationFollowStarts: Object.fromEntries([...new Set([...(parent.notificationFollowers || []), req.session.username])]
-            .filter((username) => username === req.session.username || !(parent.notificationMuted || []).includes(username))
-            .map((username) => [followKey(username), 0])),
-          notificationMuted: (parent.notificationMuted || []).filter((username) => username !== req.session.username),
-          notificationMuteStarts: Object.fromEntries((parent.notificationMuted || [])
-            .filter((username) => username !== req.session.username).map((username) => [followKey(username), 0])),
-          comentarios: [releaseComment]
+        const documentTypes = new Set();
+        const staged = [];
+        for (const formalization of formalizations) {
+          let documentType = "";
+          const selected = [];
+          for (const entry of formalization.itens) {
+            const item = parent.itens.find((candidate) => candidate.codigo === entry.codigo);
+            if (!item || item.formalizacaoId) throw fail(409, "Um item já foi formalizado ou não existe.");
+            let itemType = item.itemType;
+            if (!["material", "servico", "patrimonio"].includes(itemType) && item.catalogItemId) {
+              const catalogItem = await db.collection("catalogItems").findOne({ id: item.catalogItemId }, { session });
+              itemType = catalogItem?.itemType;
+            }
+            if (!["material", "servico", "patrimonio"].includes(itemType)) {
+              throw fail(409, "Não foi possível identificar o tipo de um item da dispensa.");
+            }
+            const itemDocumentType = itemType === "servico" ? "OS" : "AF";
+            if (documentType && documentType !== itemDocumentType) {
+              throw fail(400, "Separe materiais/patrimônio e serviços em documentos distintos.");
+            }
+            documentType = itemDocumentType;
+            selected.push({ ...item, itemType, valor_unitario: entry.preco });
+          }
+          if (formalization.tipo_documento && formalization.tipo_documento !== documentType) {
+            throw fail(400, "O tipo do documento deve corresponder aos tipos dos itens selecionados.");
+          }
+          if (documentTypes.has(documentType)) throw fail(400, "Envie no máximo uma AF e uma OS por operação.");
+          documentTypes.add(documentType);
+          const desdobroField = documentType === "AF" ? "desdobrosAF" : "desdobrosOS";
+          let desdobros = parent[desdobroField];
+          if (!Array.isArray(desdobros) || !desdobros.length) desdobros = parent.desdobros;
+          if (!Array.isArray(desdobros) || !desdobros.length) {
+            const requested = formalization.desdobros ?? (legacyContract ? req.body.desdobros : undefined);
+            try { desdobros = validateDesdobros(requested); }
+            catch (error) { throw fail(400, error.message); }
+          } else {
+            desdobros = [...desdobros];
+          }
+          const supplier = await reserveRecord(db, "suppliers", { id: formalization.supplierId }, session);
+          if (!supplier) throw fail(400, "Fornecedor não encontrado.");
+          staged.push({ formalization, documentType, selected, desdobros, supplier });
+        }
+        const itemFormalizations = new Map();
+        const createdChildren = [];
+        for (const entry of staged) {
+          const { formalization, documentType, selected, desdobros, supplier } = entry;
+          const code = documentCode(documentType, formalization.AF, parent.data);
+          const id = await counter(session);
+          const releaseComment = systemComment(`AF/OS gerada por ${req.session.displayName}.`, req.session);
+          const child = {
+            id, data: parent.data, data_entrega: parent.data_entrega, descricao: parent.descricao, titulo: parent.titulo,
+            desdobros: [...desdobros],
+            departmentId: parent.departmentId, departmentName: parent.departmentName, deliveryLocationId: parent.deliveryLocationId,
+            ...(parent.creatorName ? { creatorName: parent.creatorName } : {}),
+            fornecedor: supplier.name, codigo_fornecedor: supplier.code, codigo_publico: crypto.randomBytes(16).toString("hex"),
+            tipo_documento: documentType, AF: formalization.AF, identificado: true, codigo_documento: code, codigos_documento: [code],
+            ...recalculateOrder(selected), status: "em aberto", versao: 1, dispensaId: parent.id,
+            notificationReleaseEventId: releaseComment.notificationId,
+            notificationFollowers: [...new Set([...(parent.notificationFollowers || []), req.session.username])],
+            notificationFollowStarts: Object.fromEntries([...new Set([...(parent.notificationFollowers || []), req.session.username])]
+              .filter((username) => username === req.session.username || !(parent.notificationMuted || []).includes(username))
+              .map((username) => [followKey(username), 0])),
+            notificationMuted: (parent.notificationMuted || []).filter((username) => username !== req.session.username),
+            notificationMuteStarts: Object.fromEntries((parent.notificationMuted || [])
+              .filter((username) => username !== req.session.username).map((username) => [followKey(username), 0])),
+            comentarios: [releaseComment]
+          };
+          for (const selectedItem of selected) {
+            const itemInput = formalization.itens.find((item) => item.codigo === selectedItem.codigo);
+            itemFormalizations.set(selectedItem.codigo, {
+              formalizacaoId: id,
+              formalizacaoIdentificador: `${parent.data.slice(0, 4)}-${documentType}-${formalization.AF.replace(/^0+(?=\d)/, "")}`,
+              formalizacaoTipo: documentType, itemType: selectedItem.itemType,
+              supplierId: supplier.id, supplierName: supplier.name, finalPrice: itemInput.preco
+            });
+          }
+          await orders.insertOne(child, { session });
+          delete child._id;
+          delete child.notificationFollowers;
+          delete child.notificationMuted;
+          delete child.notificationFollowStarts;
+          delete child.notificationMuteStarts;
+          createdChildren.push(child);
+        }
+        const updatedItems = parent.itens.map((item) => itemFormalizations.has(item.codigo)
+          ? { ...item, ...itemFormalizations.get(item.codigo) } : item);
+        const setFields = {
+          itens: updatedItems,
+          status: updatedItems.every((item) => item.formalizacaoId) ? "formalizado" : "aprovado"
         };
-        const updatedItems = parent.itens.map((item) => seen.has(item.codigo) ? {
-          ...item, formalizacaoId: id, formalizacaoIdentificador: `${parent.data.slice(0, 4)}-${tipo_documento}-${AF.replace(/^0+(?=\d)/, "")}`,
-          supplierId: supplier.id, supplierName: supplier.name,
-          finalPrice: itens.find((entry) => entry.codigo === item.codigo).preco
-        } : item);
+        const allDesdobros = new Set(Array.isArray(parent.desdobros) ? parent.desdobros : []);
+        for (const { documentType, desdobros } of staged) {
+          const field = documentType === "AF" ? "desdobrosAF" : "desdobrosOS";
+          if (!Array.isArray(parent[field]) || !parent[field].length) setFields[field] = desdobros;
+          desdobros.forEach((value) => allDesdobros.add(value));
+        }
+        if (allDesdobros.size) setFields.desdobros = [...allDesdobros];
         const update = await orders.updateOne({ id: parent.id, origem: "dispensa", status: "aprovado", versao },
-          { $set: { itens: updatedItems, status: updatedItems.every((item) => item.formalizacaoId) ? "formalizado" : "aprovado",
-            ...(missingDesdobros ? { desdobros: [...desdobros] } : {}) },
-            $inc: { versao: 1 }, $push: { comentarios: systemComment(`AF/OS ${tipo_documento} ${AF} gerada por ${req.session.displayName}.`, req.session) },
+          { $set: setFields,
+            $inc: { versao: 1 }, $push: { comentarios: { $each: staged.map(({ documentType, formalization }) =>
+              systemComment(`AF/OS ${documentType} ${formalization.AF} gerada por ${req.session.displayName}.`, req.session)) } },
             ...participationUpdate(req.session) }, { session });
         if (!update.matchedCount) throw fail(409, "Dispensa alterada. Atualize a página.");
-        await orders.insertOne(child, { session });
-        delete child._id;
-        delete child.notificationFollowers;
-        delete child.notificationMuted;
-        delete child.notificationFollowStarts;
-        delete child.notificationMuteStarts;
-        return child;
+        return createdChildren;
       });
     } catch (error) {
       if (error.code === 11000 && error.keyPattern?.codigos_documento) throw fail(409, "Já existe um pedido com esta AF ou OS e ano.");
       throw error;
     }
-    res.status(201).json(result);
+    res.status(201).json(legacyContract ? children[0] : { children });
   }));
 }
 

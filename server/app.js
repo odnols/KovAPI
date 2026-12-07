@@ -711,7 +711,24 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       }
       if (current.origem === "dispensa") throw fail(400, "A dispensa deve ser avaliada nos seus detalhes.");
       if (current.pedidoPai) throw fail(400, "Edite os sub-pedidos individualmente.");
-      if (current.dispensaId) throw fail(400, "Itens e fornecedor de uma AF/OS de dispensa não podem ser alterados nesta edição.");
+      if (current.dispensaId) {
+        if (current.itens.length !== order.fields.itens.length) {
+          throw fail(400, "Os itens de uma AF/OS de dispensa não podem ser adicionados ou removidos nesta edição.");
+        }
+        order.fields.itens = order.fields.itens.map((item, index) => ({
+          ...current.itens[index], ...item, codigo: current.itens[index].codigo
+        }));
+        const expectedType = current.tipo_documento;
+        if (!["AF", "OS"].includes(expectedType) || current.itens.some((item) => item.itemType &&
+            (item.itemType === "servico" ? "OS" : "AF") !== expectedType) || order.fields.tipo_documento !== expectedType) {
+          throw fail(400, "O tipo do documento de dispensa deve corresponder aos itens formalizados.");
+        }
+      }
+      if (current.status === "concluido" && (current.itens.length !== order.fields.itens.length ||
+          current.itens.some((item, index) => item.quantidade !== order.fields.itens[index]?.quantidade ||
+            item.quantidade_entregue !== order.fields.itens[index]?.quantidade_entregue))) {
+        throw fail(409, "As quantidades de um pedido finalizado não podem ser alteradas nesta edição.");
+      }
       if ((current.cancelamentos || []).length && current.codigo_fornecedor !== order.fields.codigo_fornecedor) {
         throw fail(409, "Não é possível alterar o fornecedor de um pedido com histórico de cancelamento.");
       }
@@ -747,6 +764,41 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       if (code) Object.assign(update.$set, { codigo_documento: code, codigos_documento: codes });
       else update.$unset = { codigo_documento: "", codigos_documento: "" };
       if (comments.length) update.$push = { comentarios: { $each: comments } };
+      if (current.dispensaId) {
+        const parent = await orders.findOne({ id: current.dispensaId, origem: "dispensa" }, { session });
+        if (!parent) throw fail(409, "Dispensa vinculada não encontrada. Atualize a página.");
+        const supplier = await db.collection("suppliers").findOne({ code: order.fields.codigo_fornecedor }, { session });
+        const identifier = `${order.fields.data.slice(0, 4)}-${order.fields.tipo_documento}-${order.fields.AF.replace(/^0+(?=\d)/, "")}`;
+        let linkedItems = 0;
+        const parentItems = parent.itens.map((item) => {
+          if (item.formalizacaoId !== current.id) return item;
+          const childItem = order.fields.itens.find((entry) => entry.codigo === item.codigo);
+          if (!childItem) throw fail(409, "Os itens da AF/OS não correspondem à dispensa vinculada.");
+          linkedItems++;
+          const updatedItem = {
+            ...item, descricao: childItem.descricao, quantidade: childItem.quantidade,
+            quantidade_entregue: childItem.quantidade_entregue, finalPrice: childItem.valor_unitario,
+            formalizacaoTipo: order.fields.tipo_documento, formalizacaoIdentificador: identifier,
+            supplierName: order.fields.fornecedor
+          };
+          if (supplier) updatedItem.supplierId = supplier.id;
+          else delete updatedItem.supplierId;
+          return updatedItem;
+        });
+        if (linkedItems !== order.fields.itens.length) {
+          throw fail(409, "Os itens da AF/OS não correspondem à dispensa vinculada.");
+        }
+        const desdobrosAF = order.fields.tipo_documento === "AF" ? order.fields.desdobros : parent.desdobrosAF || [];
+        const desdobrosOS = order.fields.tipo_documento === "OS" ? order.fields.desdobros : parent.desdobrosOS || [];
+        const parentUpdate = await orders.updateOne({ id: parent.id, versao: parent.versao, origem: "dispensa" }, {
+          $set: { ...recalculateOrder(parentItems), desdobrosAF, desdobrosOS,
+            desdobros: [...new Set([...desdobrosAF, ...desdobrosOS])] },
+          $inc: { versao: 1 },
+          $push: { comentarios: systemComment(`AF/OS ${order.fields.tipo_documento} ${order.fields.AF} atualizada por ${actor(req.session)}.`, req.session) },
+          ...participationUpdate(req.session)
+        }, { session });
+        if (!parentUpdate.matchedCount) throw fail(409, "Dispensa alterada. Atualize a página.");
+      }
       const result = await orders.findOneAndUpdate(filter, update, { returnDocument: "after", projection: orderProjection, session });
       if (!result) throw fail(409, "Pedido alterado ou removido. Recarregue a página antes de salvar.");
       return result;
