@@ -382,20 +382,17 @@ test("pedido indeferido mantém consumidas as quantidades entregues e canceladas
   assert.equal((await response.json())[0].available, 7);
 });
 
-test("exclusão de pedido exige comprador, versão atual e pedido pendente sem entregas ou notas", async (t) => {
+test("exclusão exige comprador, versão atual e pedido pendente ou AF em aberto sem impedimentos", async (t) => {
   const { request, records, token } = await setup(t);
   const order = { id: "PED-EXCLUIR", versao: 1, status: "pendente", tenderId: "tender", departmentId: departmentC,
     itens: [{ tenderItemId: "item", quantidade: 5, quantidade_entregue: 0 }] };
   records.orders.push(order);
   records.notificationReads.push({ orderId: order.id, eventId: "evento" });
-  const remove = (user, versao) => request(`/api/orders/${order.id}`, { method: "DELETE", token: user, body: { versao } });
+  const remove = (user, versao, id = order.id) => request(`/api/orders/${id}`, { method: "DELETE", token: user, body: { versao } });
   const availability = async () => (await (await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: token("2") })).json())[0].available;
   assert.equal(await availability(), 999995);
   assert.equal((await remove(token("1"), 1)).status, 403);
   assert.equal((await remove(token("2"), 2)).status, 409);
-  order.status = "em aberto";
-  assert.equal((await remove(token("2"), 1)).status, 409);
-  order.status = "pendente";
   order.itens[0].quantidade_entregue = 1;
   assert.equal((await remove(token("2"), 1)).status, 409);
   order.itens[0].quantidade_entregue = 0;
@@ -412,6 +409,16 @@ test("exclusão de pedido exige comprador, versão atual e pedido pendente sem e
   assert.equal(await availability(), 1000000);
   assert.equal(records.orders.some((item) => item.id === order.id), false);
   assert.equal(records.notificationReads.length, 0);
+
+  const openAf = { ...order, id: "PED-AF-ABERTA", status: "em aberto", versao: 1,
+    tipo_documento: "AF", AF: "123", identificado: true };
+  records.orders.push(openAf);
+  records.invoices.push({ orderId: openAf.id });
+  assert.equal((await remove(token("2"), 1, openAf.id)).status, 409);
+  records.invoices.pop();
+  assert.equal((await remove(token("2"), 1, openAf.id)).status, 204);
+  assert.equal(records.orders.some((item) => item.id === openAf.id), false);
+  assert.equal(await availability(), 1000000);
 });
 
 function examplePdf() {
