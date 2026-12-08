@@ -1362,6 +1362,77 @@ test("dispensa mista gera AF e OS com desdobros próprios e permite editar AF fi
     .every((order) => order.titulo === "Título corrigido pelo documento"));
 });
 
+test("dispensa salva distribuição e encerra agrupando fornecedores e itens fracassados", async (t) => {
+  const { request, token, records } = await setup(t);
+  records.suppliers.push({ id: "supplier2", name: "Outra loja", code: "b".repeat(16) });
+  records.orders.push({
+    id: "PED-000100", origem: "dispensa", status: "aprovado", versao: 1,
+    data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa", titulo: "Compras",
+    departmentId: departmentC, desdobros: [17], comentarios: [],
+    itens: [
+      { codigo: 1, itemType: "material", descricao: "Papel", quantidade: 2, quantidade_entregue: 0, valor_unitario: 3 },
+      { codigo: 2, itemType: "material", descricao: "Caneta", quantidade: 1, quantidade_entregue: 0, valor_unitario: 4 },
+      { codigo: 3, itemType: "material", descricao: "Mesa", quantidade: 1, quantidade_entregue: 0, valor_unitario: 10 },
+      { codigo: 4, itemType: "servico", descricao: "Serviço", quantidade: 1, quantidade_entregue: 0, valor_unitario: 7 },
+      { codigo: 5, itemType: "material", descricao: "Lápis", quantidade: 1, quantidade_entregue: 0, valor_unitario: 1 }
+    ]
+  });
+  const base = "/api/exemptions/PED-000100";
+  const draft = { itens: [
+    { codigo: 1, supplierId: "supplier", preco: 5, fracassado: false },
+    { codigo: 5, supplierId: "", preco: 1, fracassado: true }
+  ], documentos: [
+    { supplierId: "supplier", tipo_documento: "AF", numero: "101" },
+    { supplierId: "supplier", tipo_documento: "OS", numero: "" }
+  ] };
+  const saved = await request(`${base}/formalization-draft`, { method: "PATCH", token: token("2"), body: { versao: 1, rascunho: draft } });
+  assert.equal(saved.status, 200);
+  assert.deepEqual((await saved.json()).formalizacaoRascunho, draft);
+  assert.equal((await request(`${base}/formalization-draft`, { method: "PATCH", token: token("2"),
+    body: { versao: 1, rascunho: draft } })).status, 409);
+  assert.equal((await request(`${base}/formalization-draft`, { method: "PATCH", token: token("1"),
+    body: { versao: 2, rascunho: draft } })).status, 403);
+  const reloaded = await (await request("/api/orders", { token: token("2") })).json();
+  assert.deepEqual(reloaded.find((entry) => entry.id === "PED-000100").formalizacaoRascunho, draft);
+  const close = { versao: 2, encerrar: true, formalizacoes: [
+    { supplierId: "supplier", numero: "101", itens: [{ codigo: 1, preco: 5 }, { codigo: 2, preco: 4 }] },
+    { supplierId: "supplier2", numero: "102", itens: [{ codigo: 3, preco: 10 }] },
+    { supplierId: "supplier2", numero: "103", itens: [{ codigo: 4, preco: 7 }] }
+  ], fracassados: [5] };
+  assert.equal((await request(`${base}/formalizations`, { method: "POST", token: token("2"), body: { ...close, fracassados: [] } })).status, 400);
+  const duplicateSupplier = { ...close, formalizacoes: [
+    { supplierId: "supplier", numero: "101", itens: [{ codigo: 1, preco: 5 }] },
+    { supplierId: "supplier", numero: "102", itens: [{ codigo: 2, preco: 4 }, { codigo: 3, preco: 10 }] },
+    { supplierId: "supplier2", numero: "103", itens: [{ codigo: 4, preco: 7 }] }
+  ] };
+  assert.equal((await request(`${base}/formalizations`, { method: "POST", token: token("2"), body: duplicateSupplier })).status, 400);
+  assert.equal(records.orders.some((entry) => entry.dispensaId === "PED-000100"), false);
+  const result = await request(`${base}/formalizations`, { method: "POST", token: token("2"), body: close });
+  assert.equal(result.status, 201);
+  const { children } = await result.json();
+  assert.deepEqual(children.map((child) => [child.fornecedor, child.tipo_documento, child.itens.length]),
+    [["Loja", "AF", 2], ["Outra loja", "AF", 1], ["Outra loja", "OS", 1]]);
+  const parent = records.orders.find((entry) => entry.id === "PED-000100");
+  assert.equal(parent.status, "formalizado");
+  assert.equal(parent.itens[4].fracassado, true);
+  assert.equal(parent.formalizacaoRascunho, undefined);
+  assert.equal((await request(`${base}/formalizations`, { method: "POST", token: token("2"), body: close })).status, 409);
+});
+
+test("dispensa pode encerrar todos itens fracassados sem documento", async (t) => {
+  const { request, token, records } = await setup(t);
+  records.orders.push({ id: "PED-000100", origem: "dispensa", status: "aprovado", versao: 1,
+    data: "2026-12-03", comentarios: [], itens: [{ codigo: 1, descricao: "Item" }] });
+  const result = await request("/api/exemptions/PED-000100/formalizations", {
+    method: "POST", token: token("2"), body: { versao: 1, encerrar: true, formalizacoes: [], fracassados: [1] }
+  });
+  assert.equal(result.status, 201);
+  assert.deepEqual((await result.json()).children, []);
+  const parent = records.orders.find((entry) => entry.id === "PED-000100");
+  assert.equal(parent.status, "formalizado");
+  assert.equal(parent.itens[0].fracassado, true);
+});
+
 test("fornecedor cadastrado associa representantes somente após aprovação", async (t) => {
   const { request, token, records } = await setup(t);
   const buyer = token("2");

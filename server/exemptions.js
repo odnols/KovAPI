@@ -7,6 +7,7 @@ const multer = require("multer");
 const { validateOrder, validateDesdobros, recalculateOrder, documentCode } = require("./order");
 const { fail, transaction, reserveDepartments } = require("./departments");
 const { eventFields, followKey, participationUpdate } = require("./notifications");
+const { saveDraft, closeFormalization } = require("./formalization");
 
 function mountExemptions(app, db, authenticate, allow, wrap) {
   const orders = db.collection("orders");
@@ -29,6 +30,26 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
     : {};
   const systemComment = (text, session) => ({ tipo: "sistema", autor: "Sistema", texto: text,
     data: new Date().toISOString(), ...eventFields(session) });
+
+  const buildChild = ({ parent, session, id, supplier, documentType, code, number, selected, desdobros, releaseComment }) => ({
+    id, data: parent.data, data_entrega: parent.data_entrega, descricao: parent.descricao, titulo: parent.titulo,
+    desdobros: [...desdobros],
+    departmentId: parent.departmentId, departmentName: parent.departmentName, deliveryLocationId: parent.deliveryLocationId,
+    ...(parent.creatorName ? { creatorName: parent.creatorName } : {}),
+    fornecedor: supplier.name, codigo_fornecedor: supplier.code, codigo_publico: crypto.randomBytes(16).toString("hex"),
+    tipo_documento: documentType, AF: number, identificado: true, codigo_documento: code, codigos_documento: [code],
+    ...recalculateOrder(selected), status: "em aberto", versao: 1, dispensaId: parent.id,
+    notificationReleaseEventId: releaseComment.notificationId,
+    notificationFollowers: [...new Set([...(parent.notificationFollowers || []), session.username])],
+    notificationFollowStarts: Object.fromEntries([...new Set([...(parent.notificationFollowers || []), session.username])]
+      .filter((username) => username === session.username || !(parent.notificationMuted || []).includes(username))
+      .map((username) => [followKey(username), 0])),
+    notificationMuted: (parent.notificationMuted || []).filter((username) => username !== session.username),
+    notificationMuteStarts: Object.fromEntries((parent.notificationMuted || [])
+      .filter((username) => username !== session.username).map((username) => [followKey(username), 0])),
+    comentarios: [releaseComment]
+  });
+  const formalizationDeps = { db, orders, orderProjection, counter, systemComment, buildChild };
 
   app.post("/api/exemptions", authenticate, allow("solicitador", "comprador"), upload, wrap(async (req, res) => {
     let input;
@@ -176,7 +197,10 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
     });
     res.json(updated);
   }));
+  app.patch("/api/exemptions/:id/formalization-draft", authenticate, allow("comprador"), wrap((req, res) => saveDraft(req, res, formalizationDeps)));
   app.post("/api/exemptions/:id/formalizations", authenticate, allow("comprador"), wrap(async (req, res) => {
+    if (req.body?.encerrar !== undefined && typeof req.body.encerrar !== "boolean") throw fail(400, "Valor inv\u00e1lido para encerrar.");
+    if (req.body?.encerrar === true) return closeFormalization(req, res, formalizationDeps);
     const { versao } = req.body || {};
     const legacyContract = !Array.isArray(req.body?.formalizacoes);
     const formalizations = legacyContract ? [req.body || {}] : req.body.formalizacoes.map((entry) =>
@@ -254,24 +278,8 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
           const code = documentCode(documentType, formalization.AF, parent.data);
           const id = await counter(session);
           const releaseComment = systemComment(`AF/OS gerada por ${req.session.displayName}.`, req.session);
-          const child = {
-            id, data: parent.data, data_entrega: parent.data_entrega, descricao: parent.descricao, titulo: parent.titulo,
-            desdobros: [...desdobros],
-            departmentId: parent.departmentId, departmentName: parent.departmentName, deliveryLocationId: parent.deliveryLocationId,
-            ...(parent.creatorName ? { creatorName: parent.creatorName } : {}),
-            fornecedor: supplier.name, codigo_fornecedor: supplier.code, codigo_publico: crypto.randomBytes(16).toString("hex"),
-            tipo_documento: documentType, AF: formalization.AF, identificado: true, codigo_documento: code, codigos_documento: [code],
-            ...recalculateOrder(selected), status: "em aberto", versao: 1, dispensaId: parent.id,
-            notificationReleaseEventId: releaseComment.notificationId,
-            notificationFollowers: [...new Set([...(parent.notificationFollowers || []), req.session.username])],
-            notificationFollowStarts: Object.fromEntries([...new Set([...(parent.notificationFollowers || []), req.session.username])]
-              .filter((username) => username === req.session.username || !(parent.notificationMuted || []).includes(username))
-              .map((username) => [followKey(username), 0])),
-            notificationMuted: (parent.notificationMuted || []).filter((username) => username !== req.session.username),
-            notificationMuteStarts: Object.fromEntries((parent.notificationMuted || [])
-              .filter((username) => username !== req.session.username).map((username) => [followKey(username), 0])),
-            comentarios: [releaseComment]
-          };
+          const child = buildChild({ parent, session: req.session, id, supplier, documentType, code, number: formalization.AF,
+            selected, desdobros, releaseComment });
           for (const selectedItem of selected) {
             const itemInput = formalization.itens.find((item) => item.codigo === selectedItem.codigo);
             itemFormalizations.set(selectedItem.codigo, {
