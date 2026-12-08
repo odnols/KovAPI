@@ -657,6 +657,12 @@ test("classificação é obrigatória no cadastro manual e ao editar itens antig
   }
   const update = (item) => request("/api/catalog-items/item", { method: "PATCH", token: buyer, body: item });
   assert.equal((await update(body)).status, 400);
+  const typeOnly = await update({ itemType: "material" });
+  assert.equal(typeOnly.status, 200);
+  const updatedItem = await typeOnly.json();
+  assert.equal(updatedItem.itemType, "material");
+  assert.equal(updatedItem.unitId, "unit");
+  assert.equal(updatedItem.unit, "un");
   const response = await update({ ...body, itemType: "servico" });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).itemType, "servico");
