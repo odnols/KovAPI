@@ -47,6 +47,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     ? { ...order, ...finalizeOrder(order.itens) }
     : order;
   const users = db.collection("users");
+  const userNotifications = db.collection("userNotifications");
   const creatorLabel = (user) => ["comprador", "administrador"].includes(user.role)
     ? "🤖 Sistema" : user.displayName || user.username;
   const sessions = db.collection("sessions");
@@ -100,9 +101,35 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         await transaction(db, async (session) => {
           await reserveRecord(db, "suppliers", { code: record.supplierCode }, session);
           await users.insertOne(record, { session });
+          const comps = await users.find({ role: "comprador", accountStatus: "approved" }, { projection: { username: 1 }, session }).toArray();
+          if (comps.length) {
+            const notification = {
+              id: crypto.randomUUID(),
+              type: "newUser",
+              username: record.username,
+              displayName: record.displayName,
+              role: record.role,
+              createdAt: new Date(),
+              notifiedTo: comps.map((c) => c.username)
+            };
+            await userNotifications.insertOne(notification, { session });
+          }
         });
       } else {
         await users.insertOne(record);
+        const comps = await users.find({ role: "comprador", accountStatus: "approved" }, { projection: { username: 1 } }).toArray();
+        if (comps.length) {
+          const notification = {
+            id: crypto.randomUUID(),
+            type: "newUser",
+            username: record.username,
+            displayName: record.displayName,
+            role: record.role,
+            createdAt: new Date(),
+            notifiedTo: comps.map((c) => c.username)
+          };
+          await userNotifications.insertOne(notification);
+        }
       }
     } catch (error) {
       if (error.code === 11000) return res.status(409).json({ error: "Nome de usuário ou e-mail indisponível." });
@@ -613,13 +640,16 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       const counter = await db.collection("counters").findOneAndUpdate(
         { _id: "orders" }, { $inc: { value: 1 } }, { upsert: true, returnDocument: "after", session }
       );
+      const comps = await users.find({ role: "comprador", accountStatus: "approved" }, { projection: { username: 1 }, session }).toArray();
+      const compradores = comps.map((u) => u.username);
+      const followers = [...new Set([req.session.username, ...compradores])];
       const record = {
         id: `PED-${String(counter.value).padStart(6, "0")}`, ...order.fields, ...binding, status: "pendente",
         creatorName: creatorLabel(req.session),
         comentarios: [...makeComments(order.comments, req.session),
           ...(req.session.role === "solicitador" ? [orderCreatedComment()] : [])],
-        notificationFollowers: [req.session.username],
-        notificationFollowStarts: { [followKey(req.session.username)]: 0 }, versao: 1
+        notificationFollowers: followers,
+        notificationFollowStarts: Object.fromEntries(followers.map((f) => [followKey(f), 0])), versao: 1
       };
       const { code, codes } = documentFields(record);
       if (code) Object.assign(record, { codigo_documento: code, codigos_documento: codes });
@@ -684,6 +714,9 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         );
         return `PED-${String(counter.value).padStart(6, "0")}`;
       };
+      const comps = await users.find({ role: "comprador", accountStatus: "approved" }, { projection: { username: 1 }, session }).toArray();
+      const compradores = comps.map((u) => u.username);
+      const followers = [...new Set([req.session.username, ...compradores])];
       const parentId = await nextId();
       const children = [];
       for (const group of groups.values()) {
@@ -697,8 +730,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         children.push({
           id: await nextId(), ...validated.fields, ...binding, status: "pendente", pedidoPaiId: parentId,
           creatorName: creatorLabel(req.session),
-          comentarios: makeComments(validated.comments, req.session), notificationFollowers: [req.session.username],
-          notificationFollowStarts: { [followKey(req.session.username)]: 0 }, versao: 1
+          comentarios: makeComments(validated.comments, req.session), notificationFollowers: followers,
+          notificationFollowStarts: Object.fromEntries(followers.map((f) => [followKey(f), 0])), versao: 1
         });
       }
       const first = children[0];
@@ -715,8 +748,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         ...recalculateOrder(itens), status: "pendente",
         creatorName: creatorLabel(req.session),
         comentarios: req.session.role === "solicitador" ? [orderCreatedComment()] : [],
-        notificationFollowers: [req.session.username],
-        notificationFollowStarts: { [followKey(req.session.username)]: 0 }, versao: 1
+        notificationFollowers: followers,
+        notificationFollowStarts: Object.fromEntries(followers.map((f) => [followKey(f), 0])), versao: 1
       };
       await orders.insertOne(parent, { session });
       await orders.insertMany(children, { session });

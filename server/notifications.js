@@ -33,6 +33,37 @@ const visibleEvents = (order, session) => {
 function mountNotifications(app, db, authenticate, wrap, orderAccess) {
   const orders = db.collection("orders");
   const reads = db.collection("notificationReads");
+  const userNotifications = db.collection("userNotifications");
+  
+  app.get("/api/notifications/users", authenticate, wrap(async (req, res) => {
+    if (req.session.role !== "comprador" && req.session.role !== "administrador") {
+      return res.status(403).json({ error: "Acesso negado." });
+    }
+    const unreadCount = await userNotifications.countDocuments({
+      notifiedTo: req.session.username,
+      readBy: { $nin: [req.session.username] }
+    });
+    const notifications = await userNotifications.find(
+      { notifiedTo: req.session.username },
+      { projection: { _id: 0 } }
+    ).sort({ createdAt: -1 }).limit(50).toArray();
+    res.json({ unread: unreadCount, notifications });
+  }));
+
+  app.post("/api/notifications/users/:id/read", authenticate, wrap(async (req, res) => {
+    if (req.session.role !== "comprador" && req.session.role !== "administrador") {
+      return res.status(403).json({ error: "Acesso negado." });
+    }
+    const result = await userNotifications.updateOne(
+      { id: req.params.id, notifiedTo: req.session.username },
+      { $addToSet: { readBy: req.session.username } }
+    );
+    if (!result.matchedCount) {
+      return res.status(404).json({ error: "Notificação não encontrada." });
+    }
+    res.status(204).end();
+  }));
+
   app.get("/api/notifications", authenticate, wrap(async (req, res) => {
     const filter = { ...orderAccess(req.session),
       ...(req.session.role === "fornecedor" ? {} : { notificationFollowers: req.session.username }) };
