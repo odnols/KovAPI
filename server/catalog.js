@@ -362,20 +362,46 @@ function catalog(db) {
       res.status(201).json(item);
     }));
     app.patch("/api/catalog-items/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
-      const unit = await units.findOne({ id: req.body?.unitId });
-      if (!unit) throw fail(400, "Selecione uma unidade de medida cadastrada.");
-      const abbr = abbreviation(req.body?.abbreviation || "");
-      const desc = description(req.body?.description || "", 2000, true);
-      const natureId = req.body?.natureId;
-      if (natureId !== undefined && typeof natureId !== "string") throw fail(400, "Selecione uma natureza válida.");
-      const fields = { name: name(req.body?.name, 100), abbreviation: abbr, description: desc, unitId: unit.id, unit: unit.name, itemType: itemType(req.body?.itemType), ...(natureId !== undefined ? { natureId } : {}) };
+      const updateFields = {};
+      const hasStructuralChanges = req.body?.name !== undefined || req.body?.abbreviation !== undefined ||
+        req.body?.description !== undefined || req.body?.unitId !== undefined;
+      
+      if (req.body?.name !== undefined) updateFields.name = name(req.body.name, 100);
+      if (req.body?.abbreviation !== undefined) {
+        const abbr = abbreviation(req.body.abbreviation || "");
+        updateFields.abbreviation = abbr;
+      }
+      if (req.body?.description !== undefined) {
+        const desc = description(req.body.description || "", 2000, true);
+        updateFields.description = desc;
+      }
+      if (req.body?.itemType !== undefined) {
+        updateFields.itemType = itemType(req.body.itemType);
+      } else if (hasStructuralChanges) {
+        throw fail(400, "Informe o tipo de item (material, serviço ou patrimônio).");
+      }
+      if (req.body?.natureId !== undefined) {
+        if (req.body.natureId !== "" && req.body.natureId !== null && typeof req.body.natureId !== "string") throw fail(400, "Selecione uma natureza válida.");
+        updateFields.natureId = req.body.natureId;
+      }
+      if (req.body?.unitId !== undefined) {
+        const unit = await units.findOne({ id: req.body.unitId });
+        if (!unit) throw fail(400, "Selecione uma unidade de medida cadastrada.");
+        updateFields.unitId = unit.id;
+        updateFields.unit = unit.name;
+      }
+      
+      if (Object.keys(updateFields).length === 0) throw fail(400, "Nenhum campo para atualizar.");
+      
       const item = await transaction(db, async (session) => {
-        if (!await reserveRecord(db, "units", { id: unit.id }, session)) throw fail(400, "Unidade não encontrada.");
-        if (natureId) {
-          const result = await natures.updateOne({ id: natureId }, { $inc: { revision: 1 } }, { session });
+        if (req.body?.unitId !== undefined) {
+          if (!await reserveRecord(db, "units", { id: req.body.unitId }, session)) throw fail(400, "Unidade não encontrada.");
+        }
+        if (req.body?.natureId !== undefined && req.body.natureId !== "" && req.body.natureId !== null) {
+          const result = await natures.updateOne({ id: req.body.natureId }, { $inc: { revision: 1 } }, { session });
           if (!result.matchedCount) throw fail(400, "Natureza não encontrada.");
         }
-        return items.findOneAndUpdate({ id: req.params.id }, { $set: fields }, { session, returnDocument: "after" });
+        return items.findOneAndUpdate({ id: req.params.id }, { $set: updateFields }, { session, returnDocument: "after" });
       });
       if (!item) throw fail(404, "Item não encontrado.");
       delete item._id;
