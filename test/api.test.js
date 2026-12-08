@@ -31,7 +31,7 @@ function fakeDatabase() {
       id: `PED-00000${index + 1}`, codigo_fornecedor: character.repeat(16), versao: 1, status: "em aberto", data: "2026-12-03", data_entrega: "2026-12-14", tipo_documento: "AF", AF: "42",
       comentarios: [{ texto: "privado", autor: "bia", data: new Date().toISOString() }]
     })),
-    invoices: [], cancellationAttachments: [], exemptionDocuments: [], notificationReads: [],
+    invoices: [], cancellationAttachments: [], exemptionDocuments: [], notificationReads: [], userNotifications: [],
     deliveryLocations: [{ id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", name: "Local" }], counters: [{ _id: "orders", value: 2 }],
     departments: [
       { id: departmentA, name: "Compras", nameKey: "compras", revision: 0 },
@@ -82,8 +82,10 @@ function fakeDatabase() {
     collections[name] = {
       async findOne(query, options = {}) { return projected(items.find((item) => matches(item, query)), options.projection); },
       find(query, options = {}) {
-        return { sort() { return this; }, async toArray() { return items.filter((item) => matches(item, query)).map((item) => projected(item, options.projection)); } };
+        return { sort() { return this; }, limit(count) { this.limitCount = count; return this; },
+          async toArray() { return items.filter((item) => matches(item, query)).slice(0, this.limitCount).map((item) => projected(item, options.projection)); } };
       },
+      async countDocuments(query) { return items.filter((item) => matches(item, query)).length; },
       async insertOne(item) {
         checkCodes(null, item.codigos_documento);
         if (name === "suppliers" && items.some((existing) => existing.code === item.code)) {
@@ -2404,6 +2406,36 @@ test("consulta de pedidos inclui somente os locais dos pedidos autorizados", asy
   delete records.orders[0].deliveryLocationId;
   const authenticated = await (await request("/api/orders", { token: token("3") })).json();
   assert.equal(authenticated[0].deliveryLocation, null);
+});
+
+test("novos cadastros notificam compradores e administradores ativos, com leitura individual", async (t) => {
+  const { request, records, token } = await setup(t);
+  records.users.push({ username: "admin", role: "administrador", accountStatus: "approved" },
+    { username: "inativo", role: "comprador", accountStatus: "rejected" });
+  records.sessions.push({ username: "admin", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
+  const base = { displayName: "Pessoa Exemplo", password: "senha longa segura" };
+  for (const body of [
+    { ...base, username: "novo", email: "novo@example.test", role: "solicitador" },
+    { ...base, username: "empresa", email: "empresa@example.test", role: "fornecedor", supplierCode: "a".repeat(16) }
+  ]) {
+    assert.equal((await request("/api/register", { method: "POST", body })).status, 201);
+  }
+  assert.equal(records.userNotifications.length, 2);
+  for (const notification of records.userNotifications) assert.deepEqual(notification.notifiedTo, ["bia", "admin"]);
+  const admin = await (await request("/api/notifications/users", { token: token("4") })).json();
+  assert.equal(admin.unread, 2);
+  assert.equal((await request(`/api/notifications/users/${admin.notifications[0].id}/read`, {
+    method: "POST", token: token("4")
+  })).status, 204);
+  assert.equal((await (await request("/api/notifications/users", { token: token("4") })).json()).unread, 1);
+  assert.equal((await (await request("/api/notifications/users", { token: token("2") })).json()).unread, 2);
+  assert.equal((await request("/api/notifications/users", { token: token("1") })).status, 403);
+  for (let index = 0; index < 50; index++) records.userNotifications.unshift({
+    id: `vista-${index}`, notifiedTo: ["admin"], readBy: ["admin"], createdAt: new Date()
+  });
+  const withOlderUnread = await (await request("/api/notifications/users", { token: token("4") })).json();
+  assert.equal(withOlderUnread.notifications.length, 50);
+  assert.ok(withOlderUnread.notifications.some((entry) => entry.id === admin.notifications[1].id));
 });
 
 test("cadastros aguardam decisão de comprador e não permitem criar compradores", async (t) => {

@@ -43,10 +43,15 @@ function mountNotifications(app, db, authenticate, wrap, orderAccess) {
       notifiedTo: req.session.username,
       readBy: { $nin: [req.session.username] }
     });
-    const notifications = await userNotifications.find(
-      { notifiedTo: req.session.username },
+    const unread = await userNotifications.find(
+      { notifiedTo: req.session.username, readBy: { $nin: [req.session.username] } },
       { projection: { _id: 0 } }
     ).sort({ createdAt: -1 }).limit(50).toArray();
+    const read = unread.length < 50 ? await userNotifications.find(
+      { notifiedTo: req.session.username, readBy: req.session.username },
+      { projection: { _id: 0 } }
+    ).sort({ createdAt: -1 }).limit(50 - unread.length).toArray() : [];
+    const notifications = [...unread, ...read];
     res.json({ unread: unreadCount, notifications });
   }));
 

@@ -101,7 +101,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         await transaction(db, async (session) => {
           await reserveRecord(db, "suppliers", { code: record.supplierCode }, session);
           await users.insertOne(record, { session });
-          const comps = await users.find({ role: "comprador", accountStatus: "approved" }, { projection: { username: 1 }, session }).toArray();
+          const comps = await users.find({ role: { $in: ["comprador", "administrador"] },
+            $or: [{ accountStatus: "approved" }, { accountStatus: { $exists: false } }] }, { projection: { username: 1 }, session }).toArray();
           if (comps.length) {
             const notification = {
               id: crypto.randomUUID(),
@@ -117,7 +118,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         });
       } else {
         await users.insertOne(record);
-        const comps = await users.find({ role: "comprador", accountStatus: "approved" }, { projection: { username: 1 } }).toArray();
+        const comps = await users.find({ role: { $in: ["comprador", "administrador"] },
+          $or: [{ accountStatus: "approved" }, { accountStatus: { $exists: false } }] }, { projection: { username: 1 } }).toArray();
         if (comps.length) {
           const notification = {
             id: crypto.randomUUID(),
