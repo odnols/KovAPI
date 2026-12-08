@@ -950,6 +950,31 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     if (!updated) return res.status(409).json({ error: "Pedido alterado ou removido. Atualize a lista e tente novamente." });
     res.json(updated);
   }));
+
+  app.delete("/api/orders/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const { versao } = req.body || {};
+    if (!Number.isSafeInteger(versao) || versao < 1) {
+      return res.status(400).json({ error: "Versão inválida." });
+    }
+    const filter = { id: req.params.id, versao };
+    const deleted = await writeOrder(async () => {
+      const current = await orders.findOne(filter);
+      if (!current) return null;
+      if (current.status !== "em aberto") {
+        throw fail(400, "Apenas pedidos em aberto podem ser excluídos.");
+      }
+      if (current.tenderId) {
+        await transaction(db, async (session) => {
+          await catalogs.validateOrder(current, current, req.session, session, current, true);
+        });
+      }
+      await orders.deleteOne({ id: current.id });
+      return current;
+    });
+    if (!deleted) return res.status(409).json({ error: "Pedido alterado ou removido. Atualize a lista e tente novamente." });
+    res.status(204).end();
+  }));
+
   app.patch("/api/orders/:id/deadline", authenticate, allow("fornecedor"), wrap(async (req, res) => {
     const { data_entrega, versao } = req.body || {};
     const parsed = typeof data_entrega === "string" && /^\d{4}-\d{2}-\d{2}$/.test(data_entrega)
