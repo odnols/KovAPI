@@ -194,9 +194,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   const released = { $in: ["em aberto", "concluido"] };
   const orderAccess = (session) => {
     if (session.role === "fornecedor") return { codigo_fornecedor: session.supplierCode, status: released };
-    if (session.role === "solicitador") {
-      return { $or: [{ status: released }, { departmentId: { $in: session.departmentIds } }] };
-    }
+    if (session.role === "solicitador") return { departmentId: { $in: session.departmentIds } };
     return {};
   };
   const accessibleOrder = async (req) => orders.findOne({
@@ -507,7 +505,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
           : { status: released, codigo_fornecedor: code, codigo_publico: { $exists: false } };
       }
       projection = { _id: 0, comentarios: 0, cancelamentos: 0, notificationFollowers: 0, notificationMuted: 0,
-        notificationFollowStarts: 0, notificationMuteStarts: 0, creatorName: 0 };
+        notificationFollowStarts: 0, notificationMuteStarts: 0, creatorName: 0, pickupRequired: 0, pickupLocation: 0 };
+      if (req.session?.role === "solicitador") Object.assign(filter, orderAccess(req.session));
     } else {
       filter = orderAccess(req.session);
     }
@@ -566,7 +565,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     }).toArray() : [];
     const descriptions = new Map(products.map((item) => [item.id, item.description]));
     const parentIds = result.filter((order) => order.pedidoPai).map((order) => order.id);
-    const children = parentIds.length ? (await orders.find({ pedidoPaiId: { $in: parentIds } }, {
+    const children = parentIds.length ? (await orders.find({ pedidoPaiId: { $in: parentIds },
+      ...(req.session?.role === "solicitador" ? orderAccess(req.session) : {}) }, {
       projection: { _id: 0, id: 1, pedidoPaiId: 1, fornecedor: 1, status: 1, total: 1,
         valor_entregue: 1, valor_aberto: 1, desdobros: 1, itens: 1 }
     }).sort({ id: 1 }).toArray()).map(finalizedOrder) : [];
@@ -635,6 +635,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     let order;
     try { order = validateOrder(req.body); } catch (error) { return res.status(400).json({ error: error.message }); }
     if (!order.fields.tipo_documento) return res.status(400).json({ error: "Selecione AF ou OS." });
+    if (order.fields.pickupRequired) return res.status(400).json({ error: "A coleta só pode ser configurada em AFs ou OSs identificadas." });
     const created = await writeOrder(() => transaction(db, async (session) => {
       const binding = await catalogs.validateOrder(order.fields, req.body, req.session, session);
       const counter = await db.collection("counters").findOneAndUpdate(
@@ -766,6 +767,14 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     const updated = await writeOrder(() => transaction(db, async (session) => {
       const current = await orders.findOne(filter, { session });
       if (!current) throw fail(409, "Pedido alterado ou removido. Recarregue a página antes de salvar.");
+      const pickupWasProvided = Object.hasOwn(req.body, "pickupRequired") || Object.hasOwn(req.body, "pickupLocation");
+      if (!pickupWasProvided) {
+        order.fields.pickupRequired = Boolean(current.pickupRequired);
+        order.fields.pickupLocation = current.pickupLocation || null;
+      } else if (order.fields.pickupRequired &&
+          (!current.identificado || !["AF", "OS"].includes(current.tipo_documento))) {
+        throw fail(400, "A coleta só pode ser configurada em AFs ou OSs identificadas.");
+      }
       if (!current.tenderId) {
         if (order.fields.codigo_fornecedor) {
           await reserveRecord(db, "suppliers", { code: order.fields.codigo_fornecedor }, session);
@@ -777,6 +786,16 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       }
       if (current.origem === "dispensa") throw fail(400, "A dispensa deve ser avaliada nos seus detalhes.");
       if (current.pedidoPai) throw fail(400, "Edite os sub-pedidos individualmente.");
+      const issuedDocument = current.identificado && ["AF", "OS"].includes(current.tipo_documento);
+      if (issuedDocument && (order.fields.itens.length < current.itens.length ||
+          current.itens.some((item, index) => {
+            const next = order.fields.itens[index];
+            const raw = req.body.itens[index];
+            return !next || item.descricao !== next.descricao ||
+              (current.tenderId && (item.tenderItemId || item.catalogItemId) !== (raw.tenderItemId || raw.catalogItemId));
+          }))) {
+        throw fail(400, "Os itens cadastrados da AF/OS não podem ser renomeados ou removidos nesta edição.");
+      }
       if (current.dispensaId) {
         if (current.itens.length !== order.fields.itens.length) {
           throw fail(400, "Os itens de uma AF/OS de dispensa não podem ser adicionados ou removidos nesta edição.");
@@ -811,6 +830,9 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       }
       if (current.tenderId) Object.assign(order.fields, await catalogs.validateOrder(order.fields, req.body, req.session, session, current));
       else if (req.body.tenderId || req.body.departmentId) throw fail(400, "Pedidos antigos não podem ser vinculados nesta edição.");
+      if (issuedDocument) {
+        current.itens.forEach((item, index) => { order.fields.itens[index].descricao = item.descricao; });
+      }
       if (protectedItems) {
         order.fields.itens.forEach((item, index) => {
           for (const key of ["quantidade_cancelada", "quantidade_devolvida"]) {
@@ -882,10 +904,10 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       if (current.origem === "dispensa" || current.dispensaId) {
         throw fail(409, "Pedidos de dispensa não podem ser excluídos nesta operação.");
       }
-      if (current.status !== "pendente" || (current.itens || []).some((item) => Number(item.quantidade_entregue || 0) !== 0) ||
+      if ((current.itens || []).some((item) => Number(item.quantidade_entregue || 0) !== 0) ||
           await db.collection("invoices").findOne({ orderId: current.id }, { session }) ||
           (current.cancelamentos || []).length || await db.collection("cancellationAttachments").findOne({ orderId: current.id }, { session })) {
-        throw fail(409, "Somente pedidos pendentes sem entregas, notas fiscais ou histórico de cancelamento podem ser excluídos.");
+        throw fail(409, "Pedidos com entregas, notas fiscais ou histórico de cancelamento não podem ser excluídos.");
       }
       if (current.tenderId) await catalogs.lock(current.tenderId, session);
       const result = await orders.deleteOne(filter, { session });
@@ -984,30 +1006,6 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     res.json(updated);
   }));
 
-  app.delete("/api/orders/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
-    const { versao } = req.body || {};
-    if (!Number.isSafeInteger(versao) || versao < 1) {
-      return res.status(400).json({ error: "Versão inválida." });
-    }
-    const filter = { id: req.params.id, versao };
-    const deleted = await writeOrder(async () => {
-      const current = await orders.findOne(filter);
-      if (!current) return null;
-      if (current.status !== "em aberto") {
-        throw fail(400, "Apenas pedidos em aberto podem ser excluídos.");
-      }
-      if (current.tenderId) {
-        await transaction(db, async (session) => {
-          await catalogs.validateOrder(current, current, req.session, session, current, true);
-        });
-      }
-      await orders.deleteOne({ id: current.id });
-      return current;
-    });
-    if (!deleted) return res.status(409).json({ error: "Pedido alterado ou removido. Atualize a lista e tente novamente." });
-    res.status(204).end();
-  }));
-
   app.patch("/api/orders/:id/deadline", authenticate, allow("fornecedor"), wrap(async (req, res) => {
     const { data_entrega, versao } = req.body || {};
     const parsed = typeof data_entrega === "string" && /^\d{4}-\d{2}-\d{2}$/.test(data_entrega)
@@ -1026,17 +1024,18 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     if (!updated) return res.status(409).json({ error: "Pedido indisponível ou alterado. Atualize a página." });
     res.json(updated);
   }));
-  app.patch("/api/orders/:id/delivery", authenticate, allow("fornecedor"), wrap(async (req, res) => {
+  app.patch("/api/orders/:id/delivery", authenticate, allow("fornecedor", "solicitador"), wrap(async (req, res) => {
     const { versao, itens } = req.body || {};
     if (!Number.isSafeInteger(versao) || versao < 1 || !Array.isArray(itens) || !itens.length || itens.length > 500) {
       throw fail(400, "Informe a versão e as quantidades entregues.");
     }
-    const filter = { id: req.params.id, codigo_fornecedor: req.session.supplierCode, status: "em aberto", versao };
+    const filter = { id: req.params.id, ...orderAccess(req.session), status: "em aberto", versao,
+      ...(req.session.role === "solicitador" ? { identificado: true, tipo_documento: { $in: ["AF", "OS"] }, pedidoPai: { $ne: true } } : {}) };
     const current = await orders.findOne(filter);
     if (!current) throw fail(409, "Pedido indisponível ou alterado. Atualize a página.");
     if (!Array.isArray(current.itens) || current.itens.some((item) => !item || typeof item !== "object" ||
-      (item.supplierCode && item.supplierCode !== req.session.supplierCode) ||
-      (item.codigo_fornecedor && item.codigo_fornecedor !== req.session.supplierCode))) {
+      (req.session.role === "fornecedor" && item.supplierCode && item.supplierCode !== req.session.supplierCode) ||
+      (req.session.role === "fornecedor" && item.codigo_fornecedor && item.codigo_fornecedor !== req.session.supplierCode))) {
       throw fail(409, "Não é possível atualizar itens de fornecedores diferentes neste pedido.");
     }
     const hasTenderNumbers = (item) => Number.isSafeInteger(item.lot) && item.lot > 0 &&
@@ -1074,7 +1073,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         const numbers = hasTenderNumbers(item) ? item : tenderItem;
         const label = numbers && hasTenderNumbers(numbers)
           ? `Item ${numbers.number}, Lote ${numbers.lot}` : `Item do pedido ${item.codigo}, Lote não informado`;
-        comments.push(systemComment(`${label}: ${item.quantidade_entregue} → ${delivered} (quantidade entregue), alterado por ${actor(req.session)}.`, req.session, "fornecedor"));
+        comments.push(systemComment(`${label}: ${item.quantidade_entregue} → ${delivered} (quantidade entregue), alterado por ${actor(req.session)}.`, req.session,
+          req.session.role === "fornecedor" ? "fornecedor" : undefined));
       }
       return { ...item, quantidade_entregue: delivered };
     });

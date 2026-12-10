@@ -382,7 +382,7 @@ test("pedido indeferido mantém consumidas as quantidades entregues e canceladas
   assert.equal((await response.json())[0].available, 7);
 });
 
-test("exclusão de pedido exige comprador, versão atual e pedido pendente sem entregas ou notas", async (t) => {
+test("exclusão de pedido aceita qualquer status e mantém proteções de registros associados", async (t) => {
   const { request, records, token } = await setup(t);
   const order = { id: "PED-EXCLUIR", versao: 1, status: "pendente", tenderId: "tender", departmentId: departmentC,
     itens: [{ tenderItemId: "item", quantidade: 5, quantidade_entregue: 0 }] };
@@ -393,9 +393,6 @@ test("exclusão de pedido exige comprador, versão atual e pedido pendente sem e
   assert.equal(await availability(), 999995);
   assert.equal((await remove(token("1"), 1)).status, 403);
   assert.equal((await remove(token("2"), 2)).status, 409);
-  order.status = "em aberto";
-  assert.equal((await remove(token("2"), 1)).status, 409);
-  order.status = "pendente";
   order.itens[0].quantidade_entregue = 1;
   assert.equal((await remove(token("2"), 1)).status, 409);
   order.itens[0].quantidade_entregue = 0;
@@ -405,12 +402,22 @@ test("exclusão de pedido exige comprador, versão atual e pedido pendente sem e
   order.cancelamentos = [{ status: "recusado" }];
   assert.equal((await remove(token("2"), 1)).status, 409);
   order.cancelamentos = [];
+  records.cancellationAttachments.push({ orderId: order.id });
+  assert.equal((await remove(token("2"), 1)).status, 409);
+  records.cancellationAttachments.pop();
   order.origem = "dispensa";
   assert.equal((await remove(token("2"), 1)).status, 409);
   delete order.origem;
-  assert.equal((await remove(token("2"), 1)).status, 204);
+  for (const [index, status] of ["pendente", "em aberto", "concluido", "indeferido"].entries()) {
+    const current = index === 0 ? order : { ...order, id: `PED-EXCLUIR-${index}`, versao: 1,
+      itens: [{ ...order.itens[0] }], comentarios: [] };
+    current.status = status;
+    if (index > 0) records.orders.push(current);
+    assert.equal((await request(`/api/orders/${current.id}`, { method: "DELETE", token: token("2"),
+      body: { versao: current.versao } })).status, 204, `status ${status}`);
+    assert.equal(records.orders.some((item) => item.id === current.id), false);
+  }
   assert.equal(await availability(), 1000000);
-  assert.equal(records.orders.some((item) => item.id === order.id), false);
   assert.equal(records.notificationReads.length, 0);
 });
 
@@ -1287,6 +1294,33 @@ test("dispensa exige PDFs, autorização e aprovação antes de gerar AFs isolad
   assert.equal((await request(`/api/departments/${departmentB}`, { method: "DELETE", token: token("2") })).status, 409);
 });
 
+test("AF e OS identificadas preservam os itens existentes na edição", async (t) => {
+  const { request, token, records } = await setup(t);
+  const { tenderId, departmentId, ...base } = validOrder;
+  for (const [index, type] of ["AF", "OS"].entries()) {
+    const current = records.orders[index];
+    const items = [
+      { codigo: 1, descricao: "Primeiro", quantidade: 2, quantidade_entregue: 0, valor_unitario: 3 },
+      { codigo: 2, descricao: "Segundo", quantidade: 1, quantidade_entregue: 0, valor_unitario: 4 }
+    ];
+    Object.assign(current, { ...base, tipo_documento: type, identificado: true, itens: items });
+    const body = { ...base, tipo_documento: type, codigo_fornecedor: current.codigo_fornecedor,
+      cnpj_fornecedor: "12ABC345000190",
+      versao: 1, itens: items.map((item) => ({ ...item })) };
+    const update = (value) => request(`/api/orders/${current.id}`, { method: "PUT", token: token("2"), body: value });
+    const removed = await update({ ...body, itens: [body.itens[1]] });
+    assert.equal(removed.status, 400);
+    assert.match((await removed.json()).error, /não podem ser renomeados ou removidos/);
+    const renamed = await update({ ...body, itens: [{ ...body.itens[0], descricao: "Alterado" }, body.itens[1]] });
+    assert.equal(renamed.status, 400);
+    const saved = await update({ ...body, itens: [{ ...body.itens[0], quantidade: 3 }, body.itens[1]] });
+    assert.equal(saved.status, 200);
+    const result = await saved.json();
+    assert.equal(result.cnpj_fornecedor, "12ABC345000190");
+    assert.deepEqual(result.itens.map((item) => [item.descricao, item.quantidade]), [["Primeiro", 3], ["Segundo", 1]]);
+  }
+});
+
 test("dispensa mista gera AF e OS com desdobros próprios e permite editar AF finalizada", async (t) => {
   const { request, token, records } = await setup(t);
   const location = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
@@ -1337,13 +1371,19 @@ test("dispensa mista gera AF e OS com desdobros próprios e permite editar AF fi
   const path = `/api/orders/${child.id}`;
   const completed = await (await request(`${path}/status`, { method: "PATCH", token: token("2"),
     body: { status: "concluido", versao: child.versao } })).json();
-  const edited = await request(path, { method: "PUT", token: token("2"), body: {
+  const editBody = {
     versao: completed.versao, data: child.data, data_entrega: child.data_entrega,
     descricao: "Papel revisado", fornecedor: child.fornecedor, codigo_fornecedor: child.codigo_fornecedor,
     AF: "303", tipo_documento: "AF", deliveryLocationId: location, desdobros: [11],
-    itens: [{ descricao: "Papel revisado", quantidade: 2, quantidade_entregue: 2, valor_unitario: 8 }],
+    itens: [{ descricao: child.itens[0].descricao, quantidade: 2, quantidade_entregue: 2, valor_unitario: 8 }],
     novos_comentarios: []
+  };
+  const renamed = await request(path, { method: "PUT", token: token("2"), body: {
+    ...editBody, itens: [{ ...editBody.itens[0], descricao: "Papel revisado" }]
   } });
+  assert.equal(renamed.status, 400);
+  assert.match((await renamed.json()).error, /não podem ser renomeados ou removidos/);
+  const edited = await request(path, { method: "PUT", token: token("2"), body: editBody });
   assert.equal(edited.status, 200);
   const updatedChild = await edited.json();
   assert.equal(updatedChild.status, "concluido");
@@ -1353,7 +1393,7 @@ test("dispensa mista gera AF e OS com desdobros próprios e permite editar AF fi
   const updatedParent = records.orders.find((order) => order.id === created.id);
   assert.equal(updatedParent.itens[0].formalizacaoIdentificador, "2026-AF-303");
   assert.equal(updatedParent.itens[0].finalPrice, 8);
-  assert.equal(updatedParent.itens[0].descricao, "Papel revisado");
+  assert.equal(updatedParent.itens[0].descricao, child.itens[0].descricao);
   const title = await request(`/api/exemptions/${child.id}/title`, { method: "PATCH", token: token("2"),
     body: { versao: updatedChild.versao, titulo: "Título corrigido pelo documento" } });
   assert.equal(title.status, 200);
@@ -1749,6 +1789,24 @@ test("consulta pública exige código e não revela mensagens", async (t) => {
   assert.equal((await request("/api/orders", { method: "POST", body: validOrder })).status, 401);
 });
 
+test("consulta por link respeita os departamentos de solicitador autenticado", async (t) => {
+  const { request, records, token } = await setup(t);
+  records.suppliers[0].shareCode = "Aa0Aa0Aa0A";
+  records.orders[0].departmentId = departmentC;
+  records.orders.push({ ...records.orders[0], id: "PED-OUTRO", departmentId: departmentA });
+  const url = "/api/orders?code=Aa0Aa0Aa0A";
+  const ids = async (bearer) => (await (await request(url, { token: bearer })).json()).map((order) => order.id);
+  assert.deepEqual(await ids(token("1")), ["PED-000001"]);
+  assert.deepEqual(await ids(), ["PED-000001", "PED-OUTRO"]);
+  assert.deepEqual(await ids(token("2")), ["PED-000001", "PED-OUTRO"]);
+  records.users[0].departmentIds = [];
+  assert.deepEqual(await ids(token("1")), []);
+  const legacyCode = "f".repeat(64);
+  records.suppliers[0].shareCode = legacyCode;
+  assert.deepEqual(await (await request(`/api/orders?code=${legacyCode}`, { token: token("1") })).json(), []);
+  assert.equal((await (await request(`/api/orders?code=${legacyCode}`)).json()).length, 2);
+});
+
 test("consulta de pedidos inclui descrições completas somente dos itens autorizados", async (t) => {
   const { request, records, token } = await setup(t);
   records.catalogItems.push({ id: "outro", name: "Outro", description: "Descrição privada de outro item" });
@@ -1793,28 +1851,81 @@ test("consulta por endereço restringe pedidos por perfil e departamento", async
   assert.deepEqual(await ids("1"), []);
 });
 
-test("solicitador acessa pedidos não enviados somente dos seus departamentos", async (t) => {
+test("coleta é validada, preservada em edições antigas e omitida na consulta pública", async (t) => {
+  const { request, token, records } = await setup(t);
+  const id = "PED-COLETA";
+  const pickupLocation = {
+    name: "Almoxarifado", cep: "01001-000", number: "12",
+    address: "Praça da Sé, Centro, São Paulo - SP", complement: "Portão lateral"
+  };
+  const current = {
+    ...validOrder, id, tenderId: undefined, status: "em aberto", identificado: true, versao: 1,
+    departmentId: departmentC
+  };
+  delete current.tenderId;
+  records.orders.push(current);
+  const { tenderId, departmentId, ...legacyFields } = validOrder;
+  const update = (body) => request(`/api/orders/${id}`, { method: "PUT", token: token("2"), body });
+  assert.equal((await update({ ...legacyFields, versao: 1, pickupRequired: true })).status, 400);
+  const enabled = await update({ ...legacyFields, versao: 1, pickupRequired: true, pickupLocation });
+  assert.equal(enabled.status, 200);
+  assert.deepEqual((await enabled.json()).pickupLocation, pickupLocation);
+  assert.equal(current.pickupRequired, true);
+
+  const requesterOrders = await (await request("/api/orders", { token: token("1") })).json();
+  assert.deepEqual(requesterOrders.find((order) => order.id === id).pickupLocation, pickupLocation);
+  const preserved = await update({ ...legacyFields, versao: 2 });
+  assert.equal(preserved.status, 200);
+  assert.deepEqual(current.pickupLocation, pickupLocation);
+  assert.equal(current.pickupRequired, true);
+
+  const publicOrders = await (await request(`/api/orders?code=${"a".repeat(16)}`)).json();
+  const publicOrder = publicOrders.find((order) => order.id === id);
+  assert.ok(publicOrder);
+  assert.equal(Object.hasOwn(publicOrder, "pickupRequired"), false);
+  assert.equal(Object.hasOwn(publicOrder, "pickupLocation"), false);
+});
+
+test("solicitador acessa somente pedidos de seus departamentos, em qualquer status", async (t) => {
   const { request, token, records } = await setup(t);
   const requester = token("1"), buyer = token("2");
   const invoiceId = new ObjectId();
+  records.orders[0].departmentId = departmentC;
+  records.orders[1].departmentId = departmentA;
+  records.orders[1].notificationFollowers = ["ana"];
+  records.orders[1].comentarios.push({ texto: "Privado", data: new Date().toISOString(),
+    notificationId: "private-event", notificationActor: "bia" });
   records.orders.push(
     { id: "PED-000003", status: "pendente", departmentId: departmentC, comentarios: [] },
     { id: "PED-000004", status: "pendente", departmentId: departmentA, comentarios: [] },
     { id: "PED-000005", status: "indeferido", departmentId: departmentA, comentarios: [] },
-    { id: "PED-000006", status: "sem dinheiro", comentarios: [] }
+    { id: "PED-000006", status: "concluido", comentarios: [] },
+    { id: "PED-000007", status: "concluido", departmentId: departmentC, comentarios: [] },
+    { id: "PED-000008", status: "concluido", departmentId: departmentA, comentarios: [] },
+    { id: "PED-000009", status: "pendente", departmentId: departmentC, pedidoPai: true, comentarios: [] },
+    { id: "PED-000010", status: "pendente", departmentId: departmentA, pedidoPaiId: "PED-000009", comentarios: [] }
   );
-  records.invoices.push({ _id: invoiceId, orderId: "PED-000004", filename: "nota.pdf", data: Buffer.from("privado") });
+  records.invoices.push({ _id: invoiceId, orderId: "PED-000002", filename: "nota.pdf", data: Buffer.from("privado") });
   const visible = await (await request("/api/orders", { token: requester })).json();
-  assert.deepEqual(visible.map((order) => order.id), ["PED-000001", "PED-000002", "PED-000003"]);
+  assert.deepEqual(visible.map((order) => order.id), ["PED-000001", "PED-000003", "PED-000007", "PED-000009"]);
+  assert.deepEqual(visible.find((order) => order.id === "PED-000009").subPedidosDetalhes, []);
   const buyerOrders = await (await request("/api/orders", { token: buyer })).json();
-  assert.equal(buyerOrders.length, 6);
-  for (const id of ["PED-000004", "PED-000005", "PED-000006"]) {
+  assert.equal(buyerOrders.length, 10);
+  for (const id of ["PED-000002", "PED-000004", "PED-000005", "PED-000006", "PED-000008"]) {
     assert.equal((await request(`/api/orders/${id}/comments`, { method: "POST", token: requester, body: { texto: "teste" } })).status, 404);
     assert.equal((await request(`/api/orders/${id}/invoices`, { token: requester })).status, 404);
+    assert.equal((await request(`/api/orders/${id}/follow`, { token: requester })).status, 404);
   }
-  assert.equal((await request(`/api/orders/PED-000004/invoices/${invoiceId}`, { token: requester })).status, 404);
+  assert.equal((await request(`/api/orders/PED-000002/invoices/${invoiceId}`, { token: requester })).status, 404);
+  assert.equal((await request("/api/orders/PED-000002/notifications/private-event/read", { method: "POST", token: requester })).status, 404);
+  assert.equal((await (await request("/api/notifications", { token: requester })).json()).events.length, 0);
   assert.equal((await request("/api/orders/PED-000003/comments", { method: "POST", token: requester, body: { texto: "permitido" } })).status, 201);
   assert.equal((await request("/api/orders/PED-000004/comments", { method: "POST", token: buyer, body: { texto: "permitido" } })).status, 201);
+  records.users[0].departmentIds = [departmentC, departmentA];
+  assert.equal((await (await request("/api/orders", { token: requester })).json()).length, 9);
+  records.users[0].departmentIds = [];
+  assert.deepEqual(await (await request("/api/orders", { token: requester })).json(), []);
+  assert.equal((await request("/api/orders/PED-000003/follow", { token: requester })).status, 404);
 });
 
 test("perfil da sessão é informado somente a usuários autenticados", async (t) => {
@@ -2021,7 +2132,7 @@ test("representante atualiza entregas somente do seu pedido aberto e registra ev
   const path = `/api/orders/${created.id}`;
   const payload = { versao: 1, itens: [{ codigo: 1, quantidade_entregue: 4 }] };
   assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: payload })).status, 409);
-  assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: requester, body: payload })).status, 403);
+  assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: requester, body: payload })).status, 409);
   assert.equal((await request(`${path}/status`, { method: "PATCH", token: buyer, body: { status: "em aberto", versao: 1, AF: "777" } })).status, 200);
   for (const itens of [[{ codigo: 1, quantidade_entregue: 6 }], [{ codigo: 1, quantidade_entregue: 2.5 }], [{ codigo: 2, quantidade_entregue: 1 }],
     [{ codigo: 1, quantidade_entregue: 2 }, { codigo: 1, quantidade_entregue: 3 }]]) {
@@ -2039,6 +2150,39 @@ test("representante atualiza entregas somente do seu pedido aberto e registra ev
   assert.deepEqual([completed.itens[0].quantidade_entregue, completed.valor_entregue, completed.valor_aberto], [5, 15, 0]);
   assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: supplier, body: { ...payload, versao: 4 } })).status, 409);
   assert.equal((await request("/api/orders/PED-000002/delivery", { method: "PATCH", token: supplier, body: payload })).status, 409);
+});
+
+test("solicitador registra apenas entregas de AFs e OSs abertas de seus departamentos", async (t) => {
+  const { request, token, records } = await setup(t);
+  const requester = token("1");
+  const item = { codigo: 1, descricao: "Item", quantidade: 5, quantidade_entregue: 1, valor_unitario: 3 };
+  for (const [index, tipo] of ["AF", "OS"].entries()) {
+    records.orders.push({ id: `PED-00001${index}`, status: "em aberto", versao: 1, identificado: true,
+      tipo_documento: tipo, departmentId: departmentC, codigo_fornecedor: "a".repeat(16), itens: [{ ...item }], comentarios: [] });
+    const path = `/api/orders/PED-00001${index}`;
+    const payload = { versao: 1, status: "concluido", itens: [{ codigo: 1, quantidade_entregue: 3, quantidade: 99, valor_unitario: 100 }] };
+    const response = await request(`${path}/delivery`, { method: "PATCH", token: requester, body: payload });
+    assert.equal(response.status, 200);
+    const updated = await response.json();
+    assert.deepEqual([updated.itens[0].quantidade, updated.itens[0].quantidade_entregue, updated.itens[0].valor_unitario, updated.status], [5, 3, 3, "em aberto"]);
+    assert.match(updated.comentarios.at(-1).texto, /Ana Exemplo \(Solicitador\)/);
+    assert.notEqual(updated.comentarios.at(-1).categoria, "fornecedor");
+    assert.equal((await request(`${path}/status`, { method: "PATCH", token: requester, body: { status: "concluido", versao: 2 } })).status, 403);
+    assert.equal((await request(path, { method: "PUT", token: requester, body: { ...validOrder, versao: 2 } })).status, 403);
+    assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: requester, body: payload })).status, 409);
+    assert.equal((await request(`${path}/delivery`, { method: "PATCH", token: requester,
+      body: { versao: 2, itens: [{ codigo: 1, quantidade_entregue: 6 }] } })).status, 400);
+  }
+  for (const [index, changes] of [
+    { departmentId: departmentB }, { departmentId: undefined }, { status: "concluido" },
+    { identificado: false }, { pedidoPai: true }, { tipo_documento: "" }
+  ].entries()) {
+    const id = `PED-00002${index}`;
+    records.orders.push({ id, status: "em aberto", versao: 1, identificado: true, tipo_documento: "AF",
+      departmentId: departmentC, codigo_fornecedor: "a".repeat(16), itens: [{ ...item }], comentarios: [], ...changes });
+    assert.equal((await request(`/api/orders/${id}/delivery`, { method: "PATCH", token: requester,
+      body: { versao: 1, itens: [{ codigo: 1, quantidade_entregue: 2 }] } })).status, 409);
+  }
 });
 
 test("eventos de pedidos antigos consultam a licitação ou indicam lote indisponível", async (t) => {
@@ -2160,7 +2304,8 @@ test("aprovação não cancela itens entregues enquanto a solicitação aguardav
 });
 
 test("mensagens e anexos exigem acesso ao pedido", async (t) => {
-  const { request, token } = await setup(t);
+  const { request, token, records } = await setup(t);
+  records.orders[0].departmentId = departmentC;
   const supplier = token("3"), requester = token("1");
   assert.equal((await request("/api/orders/PED-000002/comments", { method: "POST", token: supplier, body: { texto: "não permitido" } })).status, 404);
   const comment = await request("/api/orders/PED-000001/comments", { method: "POST", token: supplier, body: { texto: "  Recebido  " } });
