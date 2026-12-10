@@ -101,7 +101,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         await transaction(db, async (session) => {
           await reserveRecord(db, "suppliers", { code: record.supplierCode }, session);
           await users.insertOne(record, { session });
-          const comps = await users.find({ role: "comprador", accountStatus: "approved" }, { projection: { username: 1 }, session }).toArray();
+          const comps = await users.find({ role: { $in: ["comprador", "administrador"] },
+            $or: [{ accountStatus: "approved" }, { accountStatus: { $exists: false } }] }, { projection: { username: 1 }, session }).toArray();
           if (comps.length) {
             const notification = {
               id: crypto.randomUUID(),
@@ -117,7 +118,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         });
       } else {
         await users.insertOne(record);
-        const comps = await users.find({ role: "comprador", accountStatus: "approved" }, { projection: { username: 1 } }).toArray();
+        const comps = await users.find({ role: { $in: ["comprador", "administrador"] },
+          $or: [{ accountStatus: "approved" }, { accountStatus: { $exists: false } }] }, { projection: { username: 1 } }).toArray();
         if (comps.length) {
           const notification = {
             id: crypto.randomUUID(),
@@ -797,6 +799,10 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         throw fail(400, "Os itens cadastrados da AF/OS não podem ser renomeados ou removidos nesta edição.");
       }
       if (current.dispensaId) {
+        if (current.desdobroFormalizacao !== undefined &&
+            (order.fields.desdobros.length !== 1 || order.fields.desdobros[0] !== current.desdobroFormalizacao)) {
+          throw fail(400, "O desdobro desta AF/OS de dispensa não pode ser alterado após a formalização.");
+        }
         if (current.itens.length !== order.fields.itens.length) {
           throw fail(400, "Os itens de uma AF/OS de dispensa não podem ser adicionados ou removidos nesta edição.");
         }
@@ -876,11 +882,15 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         if (linkedItems !== order.fields.itens.length) {
           throw fail(409, "Os itens da AF/OS não correspondem à dispensa vinculada.");
         }
-        const desdobrosAF = order.fields.tipo_documento === "AF" ? order.fields.desdobros : parent.desdobrosAF || [];
-        const desdobrosOS = order.fields.tipo_documento === "OS" ? order.fields.desdobros : parent.desdobrosOS || [];
+        const desdobrosAF = current.desdobroFormalizacao === undefined && order.fields.tipo_documento === "AF"
+          ? order.fields.desdobros : parent.desdobrosAF || [];
+        const desdobrosOS = current.desdobroFormalizacao === undefined && order.fields.tipo_documento === "OS"
+          ? order.fields.desdobros : parent.desdobrosOS || [];
+        const desdobros = current.desdobroFormalizacao === undefined
+          ? [...new Set([...desdobrosAF, ...desdobrosOS])] : parent.desdobros || [];
         const parentUpdate = await orders.updateOne({ id: parent.id, versao: parent.versao, origem: "dispensa" }, {
           $set: { ...recalculateOrder(parentItems), desdobrosAF, desdobrosOS,
-            desdobros: [...new Set([...desdobrosAF, ...desdobrosOS])] },
+            desdobros },
           $inc: { versao: 1 },
           $push: { comentarios: systemComment(`AF/OS ${order.fields.tipo_documento} ${order.fields.AF} atualizada por ${actor(req.session)}.`, req.session) },
           ...participationUpdate(req.session)

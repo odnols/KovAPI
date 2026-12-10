@@ -31,7 +31,7 @@ function fakeDatabase() {
       id: `PED-00000${index + 1}`, codigo_fornecedor: character.repeat(16), versao: 1, status: "em aberto", data: "2026-12-03", data_entrega: "2026-12-14", tipo_documento: "AF", AF: "42",
       comentarios: [{ texto: "privado", autor: "bia", data: new Date().toISOString() }]
     })),
-    invoices: [], cancellationAttachments: [], exemptionDocuments: [], notificationReads: [],
+    invoices: [], cancellationAttachments: [], exemptionDocuments: [], notificationReads: [], userNotifications: [],
     deliveryLocations: [{ id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", name: "Local" }], counters: [{ _id: "orders", value: 2 }],
     departments: [
       { id: departmentA, name: "Compras", nameKey: "compras", revision: 0 },
@@ -82,8 +82,10 @@ function fakeDatabase() {
     collections[name] = {
       async findOne(query, options = {}) { return projected(items.find((item) => matches(item, query)), options.projection); },
       find(query, options = {}) {
-        return { sort() { return this; }, async toArray() { return items.filter((item) => matches(item, query)).map((item) => projected(item, options.projection)); } };
+        return { sort() { return this; }, limit(count) { this.limitCount = count; return this; },
+          async toArray() { return items.filter((item) => matches(item, query)).slice(0, this.limitCount).map((item) => projected(item, options.projection)); } };
       },
+      async countDocuments(query) { return items.filter((item) => matches(item, query)).length; },
       async insertOne(item) {
         checkCodes(null, item.codigos_documento);
         if (name === "suppliers" && items.some((existing) => existing.code === item.code)) {
@@ -388,7 +390,7 @@ test("exclusão de pedido aceita qualquer status e mantém proteções de regist
     itens: [{ tenderItemId: "item", quantidade: 5, quantidade_entregue: 0 }] };
   records.orders.push(order);
   records.notificationReads.push({ orderId: order.id, eventId: "evento" });
-  const remove = (user, versao) => request(`/api/orders/${order.id}`, { method: "DELETE", token: user, body: { versao } });
+  const remove = (user, versao, id = order.id) => request(`/api/orders/${id}`, { method: "DELETE", token: user, body: { versao } });
   const availability = async () => (await (await request(`/api/tenders/tender/availability?departmentId=${departmentC}`, { token: token("2") })).json())[0].available;
   assert.equal(await availability(), 999995);
   assert.equal((await remove(token("1"), 1)).status, 403);
@@ -419,6 +421,16 @@ test("exclusão de pedido aceita qualquer status e mantém proteções de regist
   }
   assert.equal(await availability(), 1000000);
   assert.equal(records.notificationReads.length, 0);
+
+  const openAf = { ...order, id: "PED-AF-ABERTA", status: "em aberto", versao: 1,
+    tipo_documento: "AF", AF: "123", identificado: true };
+  records.orders.push(openAf);
+  records.invoices.push({ orderId: openAf.id });
+  assert.equal((await remove(token("2"), 1, openAf.id)).status, 409);
+  records.invoices.pop();
+  assert.equal((await remove(token("2"), 1, openAf.id)).status, 204);
+  assert.equal(records.orders.some((item) => item.id === openAf.id), false);
+  assert.equal(await availability(), 1000000);
 });
 
 function examplePdf() {
@@ -664,6 +676,12 @@ test("classificação é obrigatória no cadastro manual e ao editar itens antig
   }
   const update = (item) => request("/api/catalog-items/item", { method: "PATCH", token: buyer, body: item });
   assert.equal((await update(body)).status, 400);
+  const typeOnly = await update({ itemType: "material" });
+  assert.equal(typeOnly.status, 200);
+  const updatedItem = await typeOnly.json();
+  assert.equal(updatedItem.itemType, "material");
+  assert.equal(updatedItem.unitId, "unit");
+  assert.equal(updatedItem.unit, "un");
   const response = await update({ ...body, itemType: "servico" });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).itemType, "servico");
@@ -1471,6 +1489,81 @@ test("dispensa pode encerrar todos itens fracassados sem documento", async (t) =
   const parent = records.orders.find((entry) => entry.id === "PED-000100");
   assert.equal(parent.status, "formalizado");
   assert.equal(parent.itens[0].fracassado, true);
+});
+
+test("dispensa agrupa por fornecedor, tipo e despesa e preserva desdobros na edição", async (t) => {
+  const { request, token, records } = await setup(t);
+  const parent = {
+    id: "PED-000100", origem: "dispensa", status: "aprovado", versao: 1,
+    data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa",
+    departmentId: departmentC, deliveryLocationId: validOrder.deliveryLocationId,
+    desdobros: [11, 22], desdobrosAF: [11, 22], comentarios: [],
+    itens: [1, 2, 3].map((codigo) => ({ codigo, itemType: "material", descricao: `Item ${codigo}`,
+      quantidade: 1, quantidade_entregue: 0, valor_unitario: 3 }))
+  };
+  records.orders.push(parent);
+  const base = "/api/exemptions/PED-000100";
+  const draft = { itens: [
+    { codigo: 1, supplierId: "supplier", preco: 3, fracassado: false, desdobro: 11 },
+    { codigo: 2, supplierId: "supplier", preco: 3, fracassado: false, desdobro: 22 }
+  ], documentos: [
+    { supplierId: "supplier", tipo_documento: "AF", numero: "101", desdobro: 11 },
+    { supplierId: "supplier", tipo_documento: "AF", numero: "102", desdobro: 22 }
+  ] };
+  const saved = await request(`${base}/formalization-draft`, { method: "PATCH", token: token("2"), body: { versao: 1, rascunho: draft } });
+  assert.equal(saved.status, 200);
+  assert.deepEqual((await saved.json()).formalizacaoRascunho, draft);
+  const invalidDraft = structuredClone(draft);
+  invalidDraft.itens[0].desdobro = 99;
+  assert.equal((await request(`${base}/formalization-draft`, { method: "PATCH", token: token("2"),
+    body: { versao: 2, rascunho: invalidDraft } })).status, 400);
+  const groups = [
+    { supplierId: "supplier", numero: "101", desdobro: 11, itens: [{ codigo: 1, preco: 3 }, { codigo: 3, preco: 3 }] },
+    { supplierId: "supplier", numero: "102", desdobro: 22, itens: [{ codigo: 2, preco: 3 }] }
+  ];
+  const close = (formalizacoes) => ({ versao: 2, encerrar: true, formalizacoes, fracassados: [] });
+  for (const invalid of [undefined, 99]) {
+    const bad = structuredClone(groups);
+    bad[0].desdobro = invalid;
+    assert.equal((await request(`${base}/formalizations`, { method: "POST", token: token("2"), body: close(bad) })).status, 400);
+  }
+  const duplicate = structuredClone(groups);
+  duplicate[1].desdobro = 11;
+  assert.equal((await request(`${base}/formalizations`, { method: "POST", token: token("2"), body: close(duplicate) })).status, 400);
+  const response = await request(`${base}/formalizations`, { method: "POST", token: token("2"), body: close(groups) });
+  assert.equal(response.status, 201);
+  const { children } = await response.json();
+  assert.deepEqual(children.map((child) => [child.desdobros, child.itens.map((item) => item.codigo)]),
+    [[[11], [1, 3]], [[22], [2]]]);
+  assert.deepEqual(parent.itens.map((item) => item.desdobroFormalizacao), [11, 22, 11]);
+  const child = children[1];
+  const edit = { versao: 1, data: child.data, data_entrega: child.data_entrega, descricao: child.descricao,
+    fornecedor: child.fornecedor, codigo_fornecedor: child.codigo_fornecedor, AF: child.AF, tipo_documento: "AF",
+    deliveryLocationId: validOrder.deliveryLocationId, desdobros: [22],
+    itens: [{ descricao: "Item 2", quantidade: 1, quantidade_entregue: 0, valor_unitario: 4 }], novos_comentarios: [] };
+  assert.equal((await request(`/api/orders/${child.id}`, { method: "PUT", token: token("2"),
+    body: { ...edit, desdobros: [11] } })).status, 400);
+  assert.equal((await request(`/api/orders/${child.id}`, { method: "PUT", token: token("2"), body: edit })).status, 200);
+  assert.deepEqual(parent.desdobrosAF, [11, 22]);
+  assert.deepEqual(parent.desdobros, [11, 22]);
+});
+
+test("dispensa antiga registra todos os desdobros informados e separa os documentos", async (t) => {
+  const { request, token, records } = await setup(t);
+  const parent = { id: "PED-000100", origem: "dispensa", status: "aprovado", versao: 1,
+    data: "2026-12-03", data_entrega: "2026-12-14", descricao: "Dispensa", comentarios: [],
+    itens: [1, 2].map((codigo) => ({ codigo, itemType: "material", descricao: `Item ${codigo}`,
+      quantidade: 1, quantidade_entregue: 0, valor_unitario: 3 })) };
+  records.orders.push(parent);
+  const formalizacoes = [11, 22].map((desdobro, index) => ({ supplierId: "supplier", numero: String(101 + index),
+    desdobro, desdobros: [11, 22], itens: [{ codigo: index + 1, preco: 3 }] }));
+  const response = await request("/api/exemptions/PED-000100/formalizations", {
+    method: "POST", token: token("2"), body: { versao: 1, encerrar: true, formalizacoes, fracassados: [] }
+  });
+  assert.equal(response.status, 201);
+  assert.deepEqual((await response.json()).children.map((child) => child.desdobros), [[11], [22]]);
+  assert.deepEqual(parent.desdobrosAF, [11, 22]);
+  assert.deepEqual(parent.desdobros, [11, 22]);
 });
 
 test("fornecedor cadastrado associa representantes somente após aprovação", async (t) => {
@@ -2536,6 +2629,36 @@ test("consulta de pedidos inclui somente os locais dos pedidos autorizados", asy
   delete records.orders[0].deliveryLocationId;
   const authenticated = await (await request("/api/orders", { token: token("3") })).json();
   assert.equal(authenticated[0].deliveryLocation, null);
+});
+
+test("novos cadastros notificam compradores e administradores ativos, com leitura individual", async (t) => {
+  const { request, records, token } = await setup(t);
+  records.users.push({ username: "admin", role: "administrador", accountStatus: "approved" },
+    { username: "inativo", role: "comprador", accountStatus: "rejected" });
+  records.sessions.push({ username: "admin", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
+  const base = { displayName: "Pessoa Exemplo", password: "senha longa segura" };
+  for (const body of [
+    { ...base, username: "novo", email: "novo@example.test", role: "solicitador" },
+    { ...base, username: "empresa", email: "empresa@example.test", role: "fornecedor", supplierCode: "a".repeat(16) }
+  ]) {
+    assert.equal((await request("/api/register", { method: "POST", body })).status, 201);
+  }
+  assert.equal(records.userNotifications.length, 2);
+  for (const notification of records.userNotifications) assert.deepEqual(notification.notifiedTo, ["bia", "admin"]);
+  const admin = await (await request("/api/notifications/users", { token: token("4") })).json();
+  assert.equal(admin.unread, 2);
+  assert.equal((await request(`/api/notifications/users/${admin.notifications[0].id}/read`, {
+    method: "POST", token: token("4")
+  })).status, 204);
+  assert.equal((await (await request("/api/notifications/users", { token: token("4") })).json()).unread, 1);
+  assert.equal((await (await request("/api/notifications/users", { token: token("2") })).json()).unread, 2);
+  assert.equal((await request("/api/notifications/users", { token: token("1") })).status, 403);
+  for (let index = 0; index < 50; index++) records.userNotifications.unshift({
+    id: `vista-${index}`, notifiedTo: ["admin"], readBy: ["admin"], createdAt: new Date()
+  });
+  const withOlderUnread = await (await request("/api/notifications/users", { token: token("4") })).json();
+  assert.equal(withOlderUnread.notifications.length, 50);
+  assert.ok(withOlderUnread.notifications.some((entry) => entry.id === admin.notifications[1].id));
 });
 
 test("cadastros aguardam decisão de comprador e não permitem criar compradores", async (t) => {

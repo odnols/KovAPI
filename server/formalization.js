@@ -10,36 +10,50 @@ const validPrice = (value) => typeof value === "number" && Number.isFinite(value
 const validVersion = (value) => Number.isSafeInteger(value) && value > 0;
 const validSupplier = (value) => typeof value === "string" && value.length > 0 && value.length <= 100;
 const validType = (value) => value === "AF" || value === "OS";
+const validDesdobro = (value) => Number.isSafeInteger(value) && value > 0;
+const parentDesdobros = (parent, type) => {
+  const typed = parent[`desdobros${type}`];
+  if (Array.isArray(typed) && typed.length) return typed;
+  if (!parent.desdobrosAF?.length && !parent.desdobrosOS?.length) return parent.desdobros || [];
+  const other = type === "AF" ? "OS" : "AF";
+  const hasOther = parent.itens.some((item) => !item.formalizacaoId &&
+    (item.itemType === "servico" ? "OS" : "AF") === other);
+  return hasOther ? [] : parent.desdobros || [];
+};
 
 async function saveDraft(req, res, { db, orders, orderProjection }) {
   const { versao, rascunho } = req.body || {};
   if (!validVersion(versao) || !rascunho || typeof rascunho !== "object" || Array.isArray(rascunho) ||
       !Array.isArray(rascunho.itens) || rascunho.itens.length > 500 ||
-      !Array.isArray(rascunho.documentos) || rascunho.documentos.length > 1000) {
+      !Array.isArray(rascunho.documentos) || rascunho.documentos.length > 1500) {
     throw fail(400, "Rascunho ou versão inválidos.");
   }
   const codes = new Set();
   const items = rascunho.itens.map((item) => {
     if (!item || !Number.isSafeInteger(item.codigo) || item.codigo < 1 || codes.has(item.codigo) ||
         typeof item.supplierId !== "string" || (item.supplierId && !validSupplier(item.supplierId)) ||
-        typeof item.fracassado !== "boolean" || (item.fracassado && item.supplierId) || !validPrice(item.preco)) {
+        typeof item.fracassado !== "boolean" || (item.fracassado && item.supplierId) || !validPrice(item.preco) ||
+        (item.desdobro !== undefined && !validDesdobro(item.desdobro))) {
       throw fail(400, "Itens do rascunho inválidos.");
     }
     codes.add(item.codigo);
-    return { codigo: item.codigo, supplierId: item.supplierId, preco: item.preco, fracassado: item.fracassado };
+    return { codigo: item.codigo, supplierId: item.supplierId, preco: item.preco, fracassado: item.fracassado,
+      ...(item.desdobro === undefined ? {} : { desdobro: item.desdobro }) };
   });
   const pairs = new Set();
   const suppliers = new Set();
   const documents = rascunho.documentos.map((doc) => {
     if (!doc || !validSupplier(doc.supplierId) || !validType(doc.tipo_documento) ||
-        typeof doc.numero !== "string" || !/^\d{0,80}$/.test(doc.numero)) {
+        typeof doc.numero !== "string" || !/^\d{0,80}$/.test(doc.numero) ||
+        (doc.desdobro !== undefined && !validDesdobro(doc.desdobro))) {
       throw fail(400, "Documentos do rascunho inválidos.");
     }
-    const key = `${doc.supplierId}:${doc.tipo_documento}`;
+    const key = JSON.stringify([doc.supplierId, doc.tipo_documento, doc.desdobro ?? null]);
     if (pairs.has(key)) throw fail(400, "Fornecedor e tipo duplicados no rascunho.");
     pairs.add(key);
     suppliers.add(doc.supplierId);
-    return { supplierId: doc.supplierId, tipo_documento: doc.tipo_documento, numero: doc.numero };
+    return { supplierId: doc.supplierId, tipo_documento: doc.tipo_documento, numero: doc.numero,
+      ...(doc.desdobro === undefined ? {} : { desdobro: doc.desdobro }) };
   });
   if (items.some((item) => item.supplierId && !suppliers.has(item.supplierId))) {
     throw fail(400, "Fornecedor de item ausente do rascunho.");
@@ -57,6 +71,15 @@ async function saveDraft(req, res, { db, orders, orderProjection }) {
     if (!parent) throw fail(409, "Dispensa não aprovada ou alterada. Atualize a página.");
     if (items.some((entry) => !parent.itens.some((item) => item.codigo === entry.codigo && !item.formalizacaoId && !item.fracassado))) {
       throw fail(409, "Um item do rascunho não está disponível.");
+    }
+    const available = (type) => parentDesdobros(parent, type).length
+      ? parentDesdobros(parent, type) : draft[`desdobros${type}`] || [];
+    if (items.some((entry) => {
+      if (entry.desdobro === undefined) return false;
+      const item = parent.itens.find((candidate) => candidate.codigo === entry.codigo);
+      return !available(item.itemType === "servico" ? "OS" : "AF").includes(entry.desdobro);
+    }) || documents.some((doc) => doc.desdobro !== undefined && !available(doc.tipo_documento).includes(doc.desdobro))) {
+      throw fail(400, "Desdobro do rascunho não pertence à dispensa.");
     }
     for (const id of suppliers) {
       if (!await db.collection("suppliers").findOne({ id }, { session })) throw fail(400, "Fornecedor não encontrado.");
@@ -124,15 +147,7 @@ async function closeFormalization(req, res, { db, orders, counter, systemComment
           type = itemDocType;
           selected.push({ ...item, itemType, valor_unitario: entry.preco });
         }
-        const key = `${doc.supplierId}:${type}`;
-        if (pairs.has(key)) throw fail(400, "Agrupe os itens de cada fornecedor e tipo em um único documento.");
-        pairs.add(key);
-        if (parent.itens.some((item) => item.formalizacaoId && item.supplierId === doc.supplierId &&
-            (item.formalizacaoTipo || (item.itemType === "servico" ? "OS" : "AF")) === type)) {
-          throw fail(409, "Este fornecedor já possui documento deste tipo na dispensa; os itens não podem ser reunidos automaticamente.");
-        }
-        let desdobros = parent[`desdobros${type}`];
-        if (!Array.isArray(desdobros) || !desdobros.length) desdobros = parent.desdobros;
+        let desdobros = parentDesdobros(parent, type);
         if (!Array.isArray(desdobros) || !desdobros.length) {
           try { desdobros = validateDesdobros(doc.desdobros); }
           catch (error) { throw fail(400, error.message); }
@@ -140,24 +155,39 @@ async function closeFormalization(req, res, { db, orders, counter, systemComment
         const previous = desdobrosByType.get(type);
         if (previous && JSON.stringify(previous) !== JSON.stringify(desdobros)) throw fail(400, `Use os mesmos desdobros em todos os documentos ${type}.`);
         desdobrosByType.set(type, [...desdobros]);
+        if ((desdobros.length > 1 && !validDesdobro(doc.desdobro)) ||
+            (doc.desdobro !== undefined && !desdobros.includes(doc.desdobro))) {
+          throw fail(400, "Selecione um desdobro válido da dispensa para cada documento.");
+        }
+        const desdobro = desdobros.length > 1 ? doc.desdobro : desdobros[0];
+        const key = JSON.stringify([doc.supplierId, type, desdobro]);
+        if (pairs.has(key)) throw fail(400, "Agrupe os itens de cada fornecedor, tipo e desdobro em um único documento.");
+        pairs.add(key);
+        if (parent.itens.some((item) => item.formalizacaoId && item.supplierId === doc.supplierId &&
+            (item.formalizacaoTipo || (item.itemType === "servico" ? "OS" : "AF")) === type &&
+            (item.desdobroFormalizacao === undefined || item.desdobroFormalizacao === desdobro))) {
+          throw fail(409, "Este fornecedor já possui documento para o mesmo tipo e desdobro; os itens não podem ser reunidos automaticamente.");
+        }
         const supplier = await reserveRecord(db, "suppliers", { id: doc.supplierId }, session);
         if (!supplier) throw fail(400, "Fornecedor não encontrado.");
-        staged.push({ doc, type, selected, desdobros, supplier });
+        staged.push({ doc, type, selected, desdobros: [desdobro], split: desdobros.length > 1, supplier });
       }
       const itemResults = new Map();
       const created = [];
       for (const entry of staged) {
-        const { doc, type, selected, desdobros, supplier } = entry;
+        const { doc, type, selected, desdobros, split, supplier } = entry;
         const code = documentCode(type, doc.numero, parent.data);
         const id = await counter(session);
         const releaseComment = systemComment(`AF/OS gerada por ${req.session.displayName}.`, req.session);
         const child = buildChild({ parent, session: req.session, id, supplier, documentType: type,
           code, number: doc.numero, selected, desdobros, releaseComment });
+        if (split) child.desdobroFormalizacao = desdobros[0];
         await orders.insertOne(child, { session });
         for (const item of selected) {
           itemResults.set(item.codigo, {
             formalizacaoId: id, formalizacaoIdentificador: `${parent.data.slice(0, 4)}-${type}-${doc.numero.replace(/^0+(?=\d)/, "")}`,
             formalizacaoTipo: type, itemType: item.itemType, supplierId: supplier.id, supplierName: supplier.name,
+            ...(split ? { desdobroFormalizacao: desdobros[0] } : {}),
             finalPrice: doc.itens.find((input) => input.codigo === item.codigo).preco
           });
         }
