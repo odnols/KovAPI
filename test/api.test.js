@@ -2793,6 +2793,56 @@ test("gestão de e-mail protege administradores e cancela tickets pendentes", as
   assert.equal((await update("admin", "admin2@example.test", token("4"))).status, 200);
 });
 
+test("bloqueio revoga sessões e impede login, inclusive por recuperação, até desbloquear", async (t) => {
+  const { request, records, token } = await setup(t);
+  Object.assign(records.users[0], { passwordHash: await hashPassword("SenhaAntiga1!"), accountStatus: "approved", recoveryMode: true });
+  records.users.push({ username: "admin", role: "administrador", accountStatus: "approved" });
+  const block = (username, blocked, auth = token("2")) => request(`/api/users/${username}/block`, { method: "PATCH", token: auth, body: { blocked } });
+  assert.equal((await block("ana", "true")).status, 400);
+  assert.equal((await block("ana", true, token("1"))).status, 403);
+  assert.equal((await block("bia", true)).status, 400);
+  assert.equal((await block("admin", true)).status, 403);
+  assert.equal((await block("ana", true)).status, 200);
+  assert.equal(records.sessions.some((session) => session.username === "ana"), false);
+  assert.equal((await request("/api/me", { token: token("1") })).status, 401);
+  records.sessions.push({ username: "ana", tokenHash: hashToken(token("5")), expiresAt: new Date(Date.now() + 60000) });
+  assert.equal((await request("/api/me", { token: token("5") })).status, 401);
+  const login = (password) => request("/api/login", { method: "POST", body: { username: "ana", password } });
+  assert.equal((await login("SenhaAntiga1!")).status, 403);
+  assert.equal((await login("")).status, 403);
+  assert.equal((await (await request("/api/users", { token: token("2") })).json()).find((user) => user.username === "ana").blocked, true);
+  assert.equal((await block("ana", false)).status, 200);
+  assert.equal((await login("SenhaAntiga1!")).status, 200);
+  assert.equal((await request("/api/me", { token: token("1") })).status, 401);
+  assert.equal((await request("/api/me", { token: token("5") })).status, 401);
+});
+
+test("exclusão reserva identidade histórica e remove credenciais e sessões", async (t) => {
+  const { request, records, token } = await setup(t);
+  Object.assign(records.users[0], { passwordHash: await hashPassword("SenhaAntiga1!"), email: "ana@example.test", emailKey: "ana@example.test" });
+  records.passwordResetRequests.push({ username: "ana", code: "SEGREDO" });
+  records.users.push({ username: "admin", role: "administrador", accountStatus: "approved" });
+  const remove = (username, auth = token("2")) => request(`/api/users/${username}`, { method: "DELETE", token: auth });
+  assert.equal((await remove("admin")).status, 403);
+  assert.equal((await remove("bia")).status, 400);
+  assert.equal((await remove("ana", token("1"))).status, 403);
+  assert.equal((await remove("ana")).status, 204);
+  assert.equal((await remove("ana")).status, 404);
+  const deleted = records.users.find((user) => user.username === "ana");
+  assert.equal(deleted.accountStatus, "deleted");
+  assert.equal(deleted.passwordHash, undefined);
+  assert.equal(deleted.email, undefined);
+  assert.equal(records.passwordResetRequests.length, 0);
+  assert.equal((await request("/api/me", { token: token("1") })).status, 401);
+  assert.equal((await request("/api/login", { method: "POST", body: { username: "ana", password: "SenhaAntiga1!" } })).status, 401);
+  assert.equal((await (await request("/api/users", { token: token("2") })).json()).some((user) => user.username === "ana"), false);
+  assert.equal((await request("/api/users/ana", { method: "PATCH", token: token("2"), body: { displayName: "Outra pessoa" } })).status, 404);
+  assert.equal((await request("/api/users/ana/role", { method: "PATCH", token: token("2"), body: { role: "comprador" } })).status, 404);
+  assert.equal((await request("/api/register", { method: "POST", body: {
+    username: "ana", displayName: "Outra Pessoa", email: "outra@example.test", password: "SenhaNova1!", role: "solicitador"
+  } })).status, 409);
+});
+
 test("atualização combinada de usuário salva e-mail e perfil na mesma operação", async (t) => {
   const { request, records, token } = await setup(t);
   const update = (username, body, auth = token("2")) => request(`/api/users/${username}`, { method: "PATCH", token: auth, body });
