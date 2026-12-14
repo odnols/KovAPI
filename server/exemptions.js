@@ -8,6 +8,7 @@ const { validateOrder, validateDesdobros, recalculateOrder, documentCode } = req
 const { fail, transaction, reserveDepartments } = require("./departments");
 const { eventFields, followKey, participationUpdate } = require("./notifications");
 const { saveDraft, closeFormalization } = require("./formalization");
+const { assertOrderDeletable } = require("./order-deletion");
 
 function mountExemptions(app, db, authenticate, allow, wrap) {
   const orders = db.collection("orders");
@@ -144,6 +145,24 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
     if (!order) throw fail(404, "Dispensa não encontrada.");
     const files = await documents.find({ orderId: order.id }, { projection: { data: 0, _id: 0 } }).toArray();
     res.json(files.map(({ type, filename }) => ({ type, filename })));
+  }));
+  app.delete("/api/exemptions/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const { versao } = req.body || {};
+    if (!Number.isSafeInteger(versao) || versao < 1) throw fail(400, "Versão inválida.");
+    await transaction(db, async (session) => {
+      const parent = await orders.findOne({ id: req.params.id, origem: "dispensa", versao }, { session });
+      if (!parent) throw fail(409, "Dispensa alterada ou removida. Atualize a página.");
+      const children = await orders.find({ dispensaId: parent.id }, { session }).toArray();
+      for (const order of [parent, ...children]) await assertOrderDeletable(db, order, session);
+      for (const order of [parent, ...children]) {
+        const filter = { id: order.id, versao: order.versao, ...(order === parent ? { origem: "dispensa" } : { dispensaId: parent.id }) };
+        const result = await orders.deleteOne(filter, { session });
+        if (!result.deletedCount) throw fail(409, "Dispensa ou pedido vinculado alterado. Atualize a página.");
+        await db.collection("notificationReads").deleteMany({ orderId: order.id }, { session });
+      }
+      await documents.deleteMany({ orderId: parent.id }, { session });
+    });
+    res.status(204).end();
   }));
   app.get("/api/exemptions/:id/documents/:type", authenticate, allow("solicitador", "comprador"), wrap(async (req, res) => {
     const order = await orders.findOne({ id: req.params.id, origem: "dispensa", ...visible(req.session) });

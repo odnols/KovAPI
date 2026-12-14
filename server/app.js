@@ -15,6 +15,7 @@ const { catalog } = require("./catalog");
 const { mountSuppliers, supplierContactFields } = require("./suppliers");
 const { reserveRecord, deletionBlockers } = require("./catalog-links");
 const { mountExemptions } = require("./exemptions");
+const { assertOrderDeletable } = require("./order-deletion");
 const { mountImports } = require("./imports");
 const { eventFields, followKey, participationUpdate, mountNotifications } = require("./notifications");
 const { normalizeEmail, mountPasswordReset } = require("./password-reset");
@@ -371,10 +372,15 @@ function createApp(db, origins, trustProxy = 0) {
   }));
   app.patch("/api/users/:username", authenticate, allow("comprador"), wrap(async (req, res) => {
     const body = req.body || {};
+    const hasDisplayName = Object.hasOwn(body, "displayName");
     const hasEmail = Object.hasOwn(body, "email");
     const hasRole = Object.hasOwn(body, "role");
     const hasDepartments = Object.hasOwn(body, "departmentIds");
-    if (!hasEmail && !hasRole && !hasDepartments) throw fail(400, "Informe ao menos um campo para atualizar.");
+    if (!hasDisplayName && !hasEmail && !hasRole && !hasDepartments) throw fail(400, "Informe ao menos um campo para atualizar.");
+    if (hasDisplayName && (typeof body.displayName !== "string" ||
+        body.displayName.trim().length < 2 || body.displayName.trim().length > 120)) {
+      throw fail(400, "Informe o nome ou razão social com 2 a 120 caracteres.");
+    }
     const email = hasEmail ? normalizeEmail(body.email) : "";
 
     let updated;
@@ -382,12 +388,18 @@ function createApp(db, origins, trustProxy = 0) {
       updated = await transaction(db, async (session) => {
         const existing = await users.findOne({ username: req.params.username }, { session });
         if (!existing) throw fail(404, "Usuário não encontrado.");
+        if (hasDisplayName && existing.role === "administrador" && req.session.role !== "administrador") {
+          throw fail(403, "Somente administradores podem alterar o nome de um administrador.");
+        }
         if (hasEmail && existing.role === "administrador" && req.session.role !== "administrador") {
           throw fail(403, "Somente administradores podem alterar o e-mail de um administrador.");
         }
 
         const fields = {};
         const unset = {};
+        if (hasDisplayName) Object.assign(fields, {
+          displayName: body.displayName.trim(), displayNameChangedBy: req.session.username, displayNameChangedAt: new Date()
+        });
         if (hasEmail) {
           const emailChanged = email !== (existing.emailKey || existing.email || "");
           const other = await users.findOne({ emailKey: email }, { session });
@@ -438,7 +450,7 @@ function createApp(db, origins, trustProxy = 0) {
     }
 
     res.json({
-      username: updated.username, email: updated.email || "", role: updated.role,
+      username: updated.username, displayName: updated.displayName || updated.username, email: updated.email || "", role: updated.role,
       departmentIds: updated.departmentIds || []
     });
   }));
@@ -885,7 +897,15 @@ function createApp(db, origins, trustProxy = 0) {
         throw fail(400, "Informe o tipo e o número da AF ou OS para este pedido.");
       }
       if (current.tenderId) Object.assign(order.fields, await catalogs.validateOrder(order.fields, req.body, req.session, session, current));
-      else if (req.body.tenderId || req.body.departmentId) throw fail(400, "Pedidos antigos não podem ser vinculados nesta edição.");
+      else if (req.body.tenderId || (req.body.departmentId !== undefined && !issuedDocument)) {
+        throw fail(400, "Pedidos antigos não podem ser vinculados nesta edição.");
+      } else if (req.body.departmentId !== undefined) {
+        validateDepartmentIds([req.body.departmentId]);
+        await reserveDepartments(db, [req.body.departmentId], session);
+        const department = await db.collection("departments").findOne({ id: req.body.departmentId }, { session });
+        if (!department) throw fail(400, "Departamento não encontrado.");
+        Object.assign(order.fields, { departmentId: department.id, departmentName: department.name });
+      }
       if (issuedDocument) {
         current.itens.forEach((item, index) => { order.fields.itens[index].descricao = item.descricao; });
       }
@@ -967,11 +987,7 @@ function createApp(db, origins, trustProxy = 0) {
       if (current.dispensaId && (!current.identificado || current.tipo_documento !== "AF")) {
         throw fail(409, "Somente AFs identificadas geradas por dispensa podem ser excluídas nesta operação.");
       }
-      if ((current.itens || []).some((item) => Number(item.quantidade_entregue || 0) !== 0) ||
-          await db.collection("invoices").findOne({ orderId: current.id }, { session }) ||
-          (current.cancelamentos || []).length || await db.collection("cancellationAttachments").findOne({ orderId: current.id }, { session })) {
-        throw fail(409, "Pedidos com entregas, notas fiscais ou histórico de cancelamento não podem ser excluídos.");
-      }
+      await assertOrderDeletable(db, current, session);
       if (current.dispensaId) {
         const parent = await orders.findOne({ id: current.dispensaId, origem: "dispensa" }, { session });
         if (!parent) throw fail(409, "Dispensa vinculada não encontrada. Atualize a página.");
