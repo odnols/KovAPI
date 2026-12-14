@@ -2654,6 +2654,41 @@ test("redefinição cria ticket, exige aprovação e força troca de senha no pr
   assert.equal((await request("/api/password-reset/confirm", { method: "POST", body: {} })).status, 410);
 });
 
+test("modo de recuperação permite login apenas com username e força troca de senha", async (t) => {
+  const { request, records, token } = await setup(t);
+  Object.assign(records.users[0], {
+    accountStatus: "approved", email: "ana@example.test", emailKey: "ana@example.test",
+    passwordHash: await hashPassword("SenhaAntiga1!")
+  });
+  const ask = (email) => request("/api/password-reset/request", { method: "POST", body: { email } });
+  const requested = await (await ask("ANA@example.test")).json();
+  
+  const approvalPath = `/api/password-reset/requests/${requested.ticketId}`;
+  const approval = await request(approvalPath, {
+    method: "PATCH", token: token("2"), body: { decision: "approved", confirmationCode: requested.code }
+  });
+  assert.equal(approval.status, 200);
+  assert.equal(records.users[0].recoveryMode, true);
+  assert.notEqual(records.users[0].recoveryModeSince, undefined);
+  
+  const loginWithoutPassword = await request("/api/login", { method: "POST", body: { username: "ana", password: "" } });
+  const recoveryLogin = await loginWithoutPassword.json();
+  assert.equal(recoveryLogin.inRecoveryMode, true);
+  assert.equal(recoveryLogin.mustChangePassword, true);
+  
+  const changed = await request("/api/account/password", {
+    method: "POST", token: recoveryLogin.token, body: { password: "NovaSenha3!" }
+  });
+  assert.equal(changed.status, 200);
+  assert.equal(records.users[0].recoveryMode, undefined);
+  assert.equal(records.users[0].recoveryModeSince, undefined);
+  
+  const normalLogin = await request("/api/login", { method: "POST", body: { username: "ana", password: "NovaSenha3!" } });
+  const normalResult = await normalLogin.json();
+  assert.equal(normalResult.inRecoveryMode, false);
+  assert.equal(normalResult.mustChangePassword, false);
+});
+
 test("gestão de e-mail protege administradores e cancela tickets pendentes", async (t) => {
   const { request, records, token } = await setup(t);
   records.users.push({ username: "admin", role: "administrador", emailKey: "admin@example.test", email: "admin@example.test" });

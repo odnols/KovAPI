@@ -152,7 +152,11 @@ function createApp(db, origins, trustProxy = 0) {
     const resetTicket = !passwordMatches && user?.mustChangePassword ? await passwordResetRequests.findOne({
       username: user.username, status: "approved", codeHash: hashToken(password.toUpperCase()), expiresAt: { $gt: new Date() }
     }) : null;
-    if ((!passwordMatches && !resetTicket) || !user) {
+    
+    const inRecoveryMode = user?.recoveryMode === true;
+    const recoveryLogin = inRecoveryMode && !passwordMatches && !password;
+    
+    if ((!passwordMatches && !resetTicket && !recoveryLogin) || !user) {
       return res.status(401).json({ error: "Usuário ou senha inválidos." });
     }
     if (user.accountStatus === "pending") return res.status(403).json({ error: "Sua conta aguarda aprovação de um comprador." });
@@ -166,7 +170,14 @@ function createApp(db, origins, trustProxy = 0) {
     const token = crypto.randomBytes(32).toString("hex");
     const expiresAt = new Date(Date.now() + 8 * 60 * 60 * 1000);
     await sessions.insertOne({ tokenHash: hashToken(token), username: user.username, expiresAt });
-    res.json({ token, username: user.username, role: user.role, expiresAt, mustChangePassword: Boolean(user.mustChangePassword) });
+    res.json({ 
+      token, 
+      username: user.username, 
+      role: user.role, 
+      expiresAt, 
+      mustChangePassword: Boolean(user.mustChangePassword),
+      inRecoveryMode: inRecoveryMode
+    });
   }));
   const identify = wrap(async (req, res, next) => {
     const match = /^Bearer ([a-f0-9]{64})$/.exec(req.get("authorization") || "");
@@ -206,7 +217,7 @@ function createApp(db, origins, trustProxy = 0) {
     const passwordHash = await hashPassword(password);
     await transaction(db, async (session) => {
       const updated = await users.updateOne({ username: req.session.username, mustChangePassword: true }, {
-        $set: { passwordHash }, $unset: { mustChangePassword: "" }
+        $set: { passwordHash }, $unset: { mustChangePassword: "", recoveryMode: "", recoveryModeSince: "" }
       }, { session });
       if (!updated.matchedCount) throw fail(409, "A senha já foi alterada. Entre novamente.");
       await passwordResetRequests.updateOne({ _id: req.session.username, status: "approved" }, {
