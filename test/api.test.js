@@ -2332,6 +2332,7 @@ test("AF ou OS identificada pode ser cancelada com data e reaberta", async (t) =
   const cancelled = await (await cancel("2026-12-10")).json();
   assert.equal(cancelled.status, "cancelado");
   assert.equal(cancelled.cancelledAt, "2026-12-10");
+  assert.equal(cancelled.comentarios.at(-1).texto, "AF 987 cancelada em 10 de dezembro de 2026 por bia (Comprador).");
   assert.equal(await availability(), 999998);
 
   const supplierOrders = await (await request("/api/orders", { token: token("3") })).json();
@@ -2340,8 +2341,10 @@ test("AF ou OS identificada pode ser cancelada com data e reaberta", async (t) =
   assert.equal(publicOrders.find((entry) => entry.id === order.id).status, "cancelado");
   assert.equal(publicOrders.find((entry) => entry.id === order.id).cancelledAt, "2026-12-10");
 
+  const changed = await (await cancel("2026-12-11", cancelled.versao)).json();
+  assert.equal(changed.comentarios.at(-1).texto, "Data de cancelamento atualizada para 11 de dezembro de 2026 por bia (Comprador).");
   const reopened = await (await request(path, {
-    method: "PATCH", token: token("2"), body: { status: "em aberto", versao: cancelled.versao }
+    method: "PATCH", token: token("2"), body: { status: "em aberto", versao: changed.versao }
   })).json();
   assert.equal(reopened.status, "em aberto");
   assert.equal(Object.hasOwn(reopened, "cancelledAt"), false);
@@ -2354,6 +2357,15 @@ test("AF ou OS identificada pode ser cancelada com data e reaberta", async (t) =
     method: "PATCH", token: token("2"),
     body: { status: "cancelado", versao: 1, cancelledAt: "2026-12-10" }
   })).status, 400);
+  const service = { ...order, id: "PED-CANCELAR-OS", status: "em aberto", versao: 1,
+    tipo_documento: "OS", AF: "456", codigo_documento: "OS456.2026", codigos_documento: ["OS456.2026"], tenderId: "" };
+  records.orders.push(service);
+  const serviceResponse = await request(`/api/orders/${service.id}/status`, {
+    method: "PATCH", token: token("2"), body: { status: "cancelado", versao: 1, cancelledAt: "2026-01-01" }
+  });
+  const cancelledService = await serviceResponse.json();
+  assert.equal(serviceResponse.status, 200, JSON.stringify(cancelledService));
+  assert.equal(cancelledService.comentarios.at(-1).texto, "OS 456 cancelada em 01 de janeiro de 2026 por bia (Comprador).");
 });
 
 test("API valida e recalcula os valores enviados", async (t) => {

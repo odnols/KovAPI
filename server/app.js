@@ -703,6 +703,9 @@ function createApp(db, origins, trustProxy = 0) {
     data: new Date().toISOString(), notificationId: crypto.randomUUID()
   });
   const formatDate = (date) => /^\d{4}-\d{2}-\d{2}$/.test(date || "") ? date.split("-").reverse().join("/") : "não informado";
+  const cancellationDateFormatter = new Intl.DateTimeFormat("pt-BR", {
+    day: "2-digit", month: "long", year: "numeric", timeZone: "UTC"
+  });
   const deadlineComment = (previous, next, session) =>
     systemComment(`Prazo de entrega alterado de ${formatDate(previous)} para ${formatDate(next)} por ${actor(session)}.`, session,
       session.role === "fornecedor" ? "fornecedor" : undefined);
@@ -1135,7 +1138,10 @@ function createApp(db, origins, trustProxy = 0) {
         if (status === "indeferido") {
           event = `Pedido indeferido por ${actor(req.session)}${current.tenderId ? "; saldo do pregão liberado." : "."}`;
         } else if (status === "cancelado") {
-          event = `${current.status === "cancelado" ? "Data de cancelamento atualizada" : `${current.tipo_documento} ${current.AF} cancelado`} para ${cancelledAt} por ${actor(req.session)}.`;
+          const date = cancellationDateFormatter.format(new Date(`${cancelledAt}T00:00:00Z`));
+          event = current.status === "cancelado"
+            ? `Data de cancelamento atualizada para ${date} por ${actor(req.session)}.`
+            : `${current.tipo_documento} ${current.AF} cancelada em ${date} por ${actor(req.session)}.`;
         } else {
           event = `Pedido ${status === "concluido" ? "concluído" : current.status === "pendente" ? "liberado" : "reaberto"} por ${actor(req.session)}.`;
         }
