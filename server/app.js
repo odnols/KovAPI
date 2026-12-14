@@ -8,7 +8,7 @@ const multer = require("multer");
 const { ObjectId } = require("mongodb");
 const crypto = require("node:crypto");
 const { isDeepStrictEqual } = require("node:util");
-const { hashPassword, verifyPassword, hashToken } = require("./auth");
+const { hashPassword, verifyPassword, hashToken, isStrongPassword } = require("./auth");
 const { validateOrder, validateDesdobros, documentCode, recalculateOrder, finalizeOrder } = require("./order");
 const { fail, transaction, validateDepartmentIds, reserveDepartments } = require("./departments");
 const { catalog } = require("./catalog");
@@ -17,7 +17,7 @@ const { reserveRecord, deletionBlockers } = require("./catalog-links");
 const { mountExemptions } = require("./exemptions");
 const { mountImports } = require("./imports");
 const { eventFields, followKey, participationUpdate, mountNotifications } = require("./notifications");
-const { normalizeEmail, createResetMailer, mountPasswordReset } = require("./password-reset");
+const { normalizeEmail, mountPasswordReset } = require("./password-reset");
 
 const isSupplierShareCode = (code) => typeof code === "string" && /^[A-Za-z0-9]{10}$/.test(code);
 const isLegacySupplierShareCode = (code) => typeof code === "string" && /^[a-f0-9]{64}$/.test(code);
@@ -30,7 +30,7 @@ const generateSupplierShareCode = () => {
   return code;
 };
 
-function createApp(db, origins, trustProxy = 0, options = {}) {
+function createApp(db, origins, trustProxy = 0) {
   const app = express();
   app.disable("x-powered-by");
   if (trustProxy) app.set("trust proxy", trustProxy);
@@ -48,12 +48,11 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     : order;
   const users = db.collection("users");
   const userNotifications = db.collection("userNotifications");
+  const passwordResetRequests = db.collection("passwordResetRequests");
   const creatorLabel = (user) => ["comprador", "administrador"].includes(user.role)
     ? "🤖 Sistema" : user.displayName || user.username;
   const sessions = db.collection("sessions");
   const departments = db.collection("departments");
-  mountPasswordReset(app, db, wrap, options.passwordResetMailer === undefined ? createResetMailer() : options.passwordResetMailer);
-
   app.get("/api/departments", wrap(async (req, res) => {
     const items = await departments.find({}, { projection: { _id: 0, id: 1, name: 1, color: 1, defaultDeliveryLocationId: 1 } }).sort({ _id: -1 }).toArray();
     res.json(items.map(({ id, name, color, defaultDeliveryLocationId }) => ({ id, name, color: color || "", defaultDeliveryLocationId: defaultDeliveryLocationId || "" })));
@@ -67,8 +66,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     if (typeof username !== "string" || !/^[a-z0-9._-]{3,50}$/.test(username.trim().toLowerCase())) {
       return res.status(400).json({ error: "Informe um usuário de 3 a 50 caracteres: letras, números, ponto, traço ou sublinhado." });
     }
-    if (typeof password !== "string" || password.length < 12 || password.length > 128) {
-      return res.status(400).json({ error: "A senha deve ter entre 12 e 128 caracteres." });
+    if (!isStrongPassword(password)) {
+      return res.status(400).json({ error: "A senha deve ter de 8 a 128 caracteres e incluir letras, números e símbolos." });
     }
     if (typeof displayName !== "string" || displayName.trim().length < 2 || displayName.trim().length > 120) {
       return res.status(400).json({ error: "Informe o nome ou razão social com 2 a 120 caracteres." });
@@ -149,7 +148,11 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     }
     const user = await users.findOne({ username: username.trim().toLowerCase() });
     const dummy = `${"0".repeat(32)}:${"0".repeat(128)}`;
-    if (!await verifyPassword(password, user ? user.passwordHash : dummy) || !user) {
+    const passwordMatches = await verifyPassword(password, user ? user.passwordHash : dummy);
+    const resetTicket = !passwordMatches && user?.mustChangePassword ? await passwordResetRequests.findOne({
+      username: user.username, status: "approved", codeHash: hashToken(password.toUpperCase()), expiresAt: { $gt: new Date() }
+    }) : null;
+    if ((!passwordMatches && !resetTicket) || !user) {
       return res.status(401).json({ error: "Usuário ou senha inválidos." });
     }
     if (user.accountStatus === "pending") return res.status(403).json({ error: "Sua conta aguarda aprovação de um comprador." });
@@ -163,7 +166,7 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     const token = crypto.randomBytes(32).toString("hex");
     const expiresAt = new Date(Date.now() + 8 * 60 * 60 * 1000);
     await sessions.insertOne({ tokenHash: hashToken(token), username: user.username, expiresAt });
-    res.json({ token, username: user.username, role: user.role, expiresAt });
+    res.json({ token, username: user.username, role: user.role, expiresAt, mustChangePassword: Boolean(user.mustChangePassword) });
   }));
   const identify = wrap(async (req, res, next) => {
     const match = /^Bearer ([a-f0-9]{64})$/.exec(req.get("authorization") || "");
@@ -177,10 +180,14 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       (user.role === "fornecedor" && !/^[a-f0-9]{16}$/.test(user.supplierCode || ""))) {
       return res.status(401).json({ error: "Conta inválida. Entre novamente." });
     }
+    req.session = { ...session, role: user.role, supplierCode: user.supplierCode, displayName: user.displayName || user.username, departmentIds: user.departmentIds || [] };
+    req.session.mustChangePassword = Boolean(user.mustChangePassword);
+    if (req.session.mustChangePassword && !["/api/account/password", "/api/logout"].includes(req.path)) {
+      return res.status(403).json({ error: "Altere sua senha para continuar usando o sistema." });
+    }
     if (user.role === "fornecedor" && !await db.collection("suppliers").findOne({ code: user.supplierCode })) {
       return res.status(403).json({ error: "O fornecedor ainda não está cadastrado. Entre em contato com um comprador para regularizar a conta." });
     }
-    req.session = { ...session, role: user.role, supplierCode: user.supplierCode, displayName: user.displayName || user.username, departmentIds: user.departmentIds || [] };
     next();
   });
   const authenticate = [identify, (req, res, next) => {
@@ -189,11 +196,31 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
   }];
   const allow = (...roles) => (req, res, next) => (roles.includes(req.session.role) || (req.session.role === "administrador" && roles.includes("comprador")))
     ? next() : res.status(403).json({ error: "Seu perfil não tem permissão para esta ação." });
+  mountPasswordReset(app, db, wrap, authenticate, allow);
+  app.post("/api/account/password", authenticate, wrap(async (req, res) => {
+    const { password } = req.body || {};
+    if (!req.session.mustChangePassword) throw fail(409, "Não há alteração obrigatória de senha para esta conta.");
+    if (!isStrongPassword(password)) {
+      throw fail(400, "A senha deve ter de 8 a 128 caracteres e incluir letras, números e símbolos.");
+    }
+    const passwordHash = await hashPassword(password);
+    await transaction(db, async (session) => {
+      const updated = await users.updateOne({ username: req.session.username, mustChangePassword: true }, {
+        $set: { passwordHash }, $unset: { mustChangePassword: "" }
+      }, { session });
+      if (!updated.matchedCount) throw fail(409, "A senha já foi alterada. Entre novamente.");
+      await passwordResetRequests.updateOne({ _id: req.session.username, status: "approved" }, {
+        $set: { status: "completed", completedAt: new Date() }, $unset: { code: "", codeHash: "" }
+      }, { session });
+      await sessions.deleteMany({ username: req.session.username, tokenHash: { $ne: req.session.tokenHash } }, { session });
+    });
+    res.json({ message: "Senha alterada. Você já pode continuar usando o sistema." });
+  }));
   app.get("/api/catalog/deletion-blockers", authenticate, allow("comprador"), wrap(async (req, res) => {
     res.json(await deletionBlockers(db));
   }));
   mountSuppliers(app, db, authenticate, allow, wrap);
-  const released = { $in: ["em aberto", "concluido"] };
+  const released = { $in: ["em aberto", "concluido", "cancelado"] };
   const orderAccess = (session) => {
     if (session.role === "fornecedor") return { codigo_fornecedor: session.supplierCode, status: released };
     if (session.role === "solicitador") return { departmentId: { $in: session.departmentIds } };
@@ -351,14 +378,19 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
         const fields = {};
         const unset = {};
         if (hasEmail) {
+          const emailChanged = email !== (existing.emailKey || existing.email || "");
           const other = await users.findOne({ emailKey: email }, { session });
           if (other && other.username !== existing.username) throw fail(409, "Este e-mail já está vinculado a outra conta.");
           Object.assign(fields, {
             email, emailKey: email, emailChangedBy: req.session.username, emailChangedAt: new Date()
           });
           Object.assign(unset, {
-            passwordResetHash: "", passwordResetExpiresAt: "", passwordResetSentAt: ""
+            passwordResetHash: "", passwordResetExpiresAt: "", passwordResetSentAt: "", passwordResetRequestedAt: ""
           });
+          if (emailChanged) await passwordResetRequests.updateOne({ _id: existing.username, status: "pending" }, {
+            $set: { status: "cancelled", cancelledAt: new Date(), cancelledBy: req.session.username },
+            $unset: { code: "", codeHash: "" }
+          }, { session });
         }
         if (hasRole) {
           if (existing.role === "administrador" && req.session.role !== "administrador") {
@@ -415,6 +447,13 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       throw error;
     }
     if (!updated) throw fail(409, "Usuário alterado. Atualize e tente novamente.");
+    if (email !== (existing.emailKey || existing.email || "")) {
+      await passwordResetRequests.updateOne({ _id: existing.username, status: "pending" }, {
+        $set: { status: "cancelled", cancelledAt: new Date(), cancelledBy: req.session.username },
+        $unset: { code: "", codeHash: "" }
+      });
+      await users.updateOne({ username: existing.username }, { $unset: { passwordResetRequestedAt: "" } });
+    }
     res.json({ username: updated.username, email: updated.email });
   }));
   app.patch("/api/users/:username/role", authenticate, allow("comprador"), wrap(async (req, res) => {
@@ -911,13 +950,42 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       const current = await orders.findOne(filter, { session });
       if (!current) throw fail(409, "Pedido alterado ou removido. Recarregue a página.");
       if (current.pedidoPai) throw fail(409, "Exclua os sub-pedidos individualmente.");
-      if (current.origem === "dispensa" || current.dispensaId) {
-        throw fail(409, "Pedidos de dispensa não podem ser excluídos nesta operação.");
+      if (current.origem === "dispensa") {
+        throw fail(409, "Dispensas não podem ser excluídas nesta operação.");
+      }
+      if (current.dispensaId && (!current.identificado || current.tipo_documento !== "AF")) {
+        throw fail(409, "Somente AFs identificadas geradas por dispensa podem ser excluídas nesta operação.");
       }
       if ((current.itens || []).some((item) => Number(item.quantidade_entregue || 0) !== 0) ||
           await db.collection("invoices").findOne({ orderId: current.id }, { session }) ||
           (current.cancelamentos || []).length || await db.collection("cancellationAttachments").findOne({ orderId: current.id }, { session })) {
         throw fail(409, "Pedidos com entregas, notas fiscais ou histórico de cancelamento não podem ser excluídos.");
+      }
+      if (current.dispensaId) {
+        const parent = await orders.findOne({ id: current.dispensaId, origem: "dispensa" }, { session });
+        if (!parent) throw fail(409, "Dispensa vinculada não encontrada. Atualize a página.");
+        const childCodes = new Set((current.itens || []).map((item) => item.codigo));
+        const linkedItems = parent.itens.filter((item) => item.formalizacaoId === current.id);
+        if (!childCodes.size || childCodes.size !== current.itens.length || linkedItems.length !== childCodes.size ||
+            linkedItems.some((item) => !childCodes.has(item.codigo))) {
+          throw fail(409, "Os itens da AF não correspondem à dispensa vinculada. Atualize a página.");
+        }
+        const parentItems = parent.itens.map((item) => {
+          if (item.formalizacaoId !== current.id) return item;
+          const restored = { ...item };
+          for (const field of ["formalizacaoId", "formalizacaoIdentificador", "formalizacaoTipo",
+            "supplierId", "supplierName", "finalPrice", "desdobroFormalizacao"]) {
+            delete restored[field];
+          }
+          return restored;
+        });
+        const parentUpdate = await orders.updateOne({ id: parent.id, versao: parent.versao, origem: "dispensa" }, {
+          $set: { ...recalculateOrder(parentItems), status: "aprovado" },
+          $inc: { versao: 1 },
+          $push: { comentarios: systemComment(`AF ${current.AF} removida por ${actor(req.session)}.`, req.session) },
+          ...participationUpdate(req.session)
+        }, { session });
+        if (!parentUpdate.matchedCount) throw fail(409, "Dispensa alterada. Atualize a página.");
       }
       if (current.tenderId) await catalogs.lock(current.tenderId, session);
       const result = await orders.deleteOne(filter, { session });
@@ -936,9 +1004,18 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
     res.status(204).end();
   }));
   app.patch("/api/orders/:id/status", authenticate, allow("comprador"), wrap(async (req, res) => {
-    const { status, versao, data_entrega } = req.body || {};
-    if (!["em aberto", "concluido", "indeferido"].includes(status) || !Number.isSafeInteger(versao) || versao < 1) {
+    const { status, versao, data_entrega, cancelledAt } = req.body || {};
+    if (!["em aberto", "concluido", "indeferido", "cancelado"].includes(status) || !Number.isSafeInteger(versao) || versao < 1) {
       return res.status(400).json({ error: "Status ou versão inválidos." });
+    }
+    if (status === "cancelado") {
+      const parsed = typeof cancelledAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(cancelledAt)
+        ? new Date(`${cancelledAt}T00:00:00Z`) : new Date(NaN);
+      if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== cancelledAt) {
+        return res.status(400).json({ error: "Informe uma data de cancelamento válida." });
+      }
+    } else if (cancelledAt !== undefined) {
+      return res.status(400).json({ error: "A data de cancelamento só pode ser informada ao cancelar o pedido." });
     }
     if (data_entrega !== undefined) {
       const parsed = typeof data_entrega === "string" && /^\d{4}-\d{2}-\d{2}$/.test(data_entrega)
@@ -953,19 +1030,31 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
       if (!current) return null;
       if (current.origem === "dispensa") throw fail(400, "A dispensa deve ser avaliada nos seus detalhes.");
       if (current.pedidoPai) throw fail(400, "Altere o status dos sub-pedidos individualmente.");
+      if (status === "cancelado" && (!current.identificado || !["AF", "OS"].includes(current.tipo_documento))) {
+        throw fail(400, "Somente AFs ou OSs identificadas podem ser canceladas.");
+      }
+      if (status === "cancelado" && current.status === "pendente") {
+        throw fail(400, "Libere o pedido antes de cancelá-lo.");
+      }
       if (data_entrega !== undefined && (current.status !== "pendente" || status !== "em aberto")) {
         throw fail(400, "O prazo só pode ser informado na liberação de um pedido pendente.");
       }
       const update = { $set: { status }, $inc: { versao: 1 } };
+      if (status === "cancelado") update.$set.cancelledAt = cancelledAt;
+      else update.$unset = { cancelledAt: "" };
       if (status === "concluido" && Array.isArray(current.itens) && current.itens.length) {
         try { Object.assign(update.$set, finalizeOrder(current.itens)); }
         catch (error) { throw fail(409, error.message); }
       }
-      if (current.status !== status) {
+      const cancellationDateChanged = status === "cancelado" && current.cancelledAt !== cancelledAt;
+      if (current.status !== status || cancellationDateChanged) {
         if (current.status === "pendente" && !["em aberto", "indeferido"].includes(status)) {
           throw fail(400, "Libere o pedido como em aberto antes de concluí-lo.");
         }
         if (current.status === "indeferido" && status === "concluido") {
+          throw fail(400, "Reabra o pedido antes de concluí-lo.");
+        }
+        if (current.status === "cancelado" && status === "concluido") {
           throw fail(400, "Reabra o pedido antes de concluí-lo.");
         }
         if (status === "indeferido" && !["pendente", "em aberto"].includes(current.status)) {
@@ -982,13 +1071,18 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
           catch (error) { throw fail(400, error.message); }
           Object.assign(update.$set, { tipo_documento: tipo, AF: numero.trim(), identificado: true, codigo_documento: document.code, codigos_documento: document.codes });
         }
-        const event = status === "indeferido"
-          ? `Pedido indeferido por ${actor(req.session)}${current.tenderId ? "; saldo do pregão liberado." : "."}`
-          : `Pedido ${status === "concluido" ? "concluído" : current.status === "pendente" ? "liberado" : "reaberto"} por ${actor(req.session)}.`;
+        let event;
+        if (status === "indeferido") {
+          event = `Pedido indeferido por ${actor(req.session)}${current.tenderId ? "; saldo do pregão liberado." : "."}`;
+        } else if (status === "cancelado") {
+          event = `${current.status === "cancelado" ? "Data de cancelamento atualizada" : `${current.tipo_documento} ${current.AF} cancelado`} para ${cancelledAt} por ${actor(req.session)}.`;
+        } else {
+          event = `Pedido ${status === "concluido" ? "concluído" : current.status === "pendente" ? "liberado" : "reaberto"} por ${actor(req.session)}.`;
+        }
         const statusComment = systemComment(event, req.session);
         update.$push = { comentarios: statusComment };
         if (status === "concluido") update.$set.completedAt = statusComment.data;
-        else if (current.status === "concluido" && status === "em aberto") update.$unset = { completedAt: "" };
+        else if (current.status === "concluido" && status === "em aberto") update.$unset.completedAt = "";
         if (current.status === "pendente" && status === "em aberto") {
           update.$set.notificationReleaseEventId = statusComment.notificationId;
           if (data_entrega !== undefined) {
@@ -1002,7 +1096,8 @@ function createApp(db, origins, trustProxy = 0, options = {}) {
           }
         }
         Object.assign(update, participationUpdate(req.session));
-        if (current.tenderId && (status === "indeferido" || current.status === "indeferido")) {
+        if (current.tenderId && (["indeferido", "cancelado"].includes(status) ||
+            ["indeferido", "cancelado"].includes(current.status))) {
           if (status === "em aberto") {
             await catalogs.validateOrder(current, current, req.session, session, current, true);
           } else {

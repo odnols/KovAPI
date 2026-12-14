@@ -6,7 +6,7 @@ const crypto = require("node:crypto");
 const { MongoClient } = require("mongodb");
 const { connectDatabase } = require("../server/db");
 const { createApp } = require("../server/app");
-const { hashToken } = require("../server/auth");
+const { hashPassword, hashToken } = require("../server/auth");
 
 test("código de fornecedor é único e permanece igual sob geração concorrente", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
   process.env.MONGODB_URI = process.env.TEST_MONGODB_URI;
@@ -138,25 +138,43 @@ test("importações concorrentes não criam pregões duplicados", { skip: !proce
   assert.equal(await db.collection("tenders").countDocuments({ name: "Pregão" }), 1);
 });
 
-test("redefinição concorrente usa o token uma vez e revoga sessões no MongoDB", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
+test("aprovação de redefinição e troca de senha são atômicas no MongoDB", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
   process.env.MONGODB_URI = process.env.TEST_MONGODB_URI;
   process.env.MONGODB_DB = `kova_test_${crypto.randomUUID().replace(/-/g, "")}`;
   const { client, db } = await connectDatabase();
   t.after(async () => { await db.dropDatabase(); await client.close(); });
-  await db.collection("users").insertOne({ username: "ana", role: "solicitador", email: "ana@example.test", emailKey: "ana@example.test" });
-  await db.collection("sessions").insertOne({ username: "ana", tokenHash: hashToken("1".repeat(64)), expiresAt: new Date(Date.now() + 60000) });
-  let resetToken;
-  const server = createApp(db, ["http://localhost:5500"], 0, {
-    passwordResetMailer: { send: async (email, value) => { resetToken = value; } }
-  }).listen(0);
+  const requester = "1".repeat(64), buyer = "2".repeat(64);
+  await db.collection("users").insertMany([
+    { username: "ana", role: "solicitador", email: "ana@example.test", emailKey: "ana@example.test",
+      accountStatus: "approved", passwordHash: await hashPassword("SenhaAntiga1!") },
+    { username: "bia", role: "comprador", accountStatus: "approved" }
+  ]);
+  await db.collection("sessions").insertMany([["ana", requester], ["bia", buyer]].map(([username, token]) => ({
+    username, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + 60000)
+  })));
+  const server = createApp(db, ["http://localhost:5500"]).listen(0);
   await new Promise((resolve) => server.once("listening", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const post = (path, body) => fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  assert.equal((await post("/api/password-reset/request", { email: "ana@example.test" })).status, 200);
-  const race = await Promise.all([1, 2].map(() => post("/api/password-reset/confirm", { token: resetToken, password: "nova senha segura" })));
-  assert.deepEqual(race.map((response) => response.status).sort(), [200, 400]);
+  const send = (path, method, body, token) => fetch(base + path, {
+    method, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body)
+  });
+  const requested = await (await send("/api/password-reset/request", "POST", { email: "ana@example.test" })).json();
+  assert.match(requested.code, /^[A-HJ-NP-Z2-9]{12}$/);
+  const approvals = await Promise.all([1, 2].map(() => send(
+    `/api/password-reset/requests/${requested.ticketId}`, "PATCH",
+    { decision: "approved", confirmationCode: requested.code }, buyer
+  )));
+  assert.deepEqual(approvals.map((response) => response.status).sort(), [200, 404]);
   assert.equal(await db.collection("sessions").countDocuments({ username: "ana" }), 0);
+  const login = await (await send("/api/login", "POST", { username: "ana", password: requested.code })).json();
+  assert.equal(login.mustChangePassword, true);
+  const changes = await Promise.all([1, 2].map(() => send(
+    "/api/account/password", "POST", { password: "NovaSenha2!" }, login.token
+  )));
+  assert.deepEqual(changes.map((response) => response.status).sort(), [200, 409]);
+  assert.equal((await db.collection("users").findOne({ username: "ana" })).mustChangePassword, undefined);
 });
 
 test("dispensa persiste PDFs e impede formalização concorrente duplicada", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
@@ -462,7 +480,7 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
       assert.equal(balance[0].available, 8);
     }
   });
-  const registration = { username: "nova", email: "nova@example.test", displayName: "Nova Empresa", password: "senha longa segura", role: "fornecedor", supplierCode: "a".repeat(16),
+  const registration = { username: "nova", email: "nova@example.test", displayName: "Nova Empresa", password: "SenhaSegura1!", role: "fornecedor", supplierCode: "a".repeat(16),
     supplierContact: { cep: "12345-678", number: "10", address: "Rua A", complement: "Sala 2", phone: "123", email: "empresa@example.test" } };
   assert.equal((await request("/api/register", "POST", registration)).status, 201);
   assert.equal((await db.collection("suppliers").findOne({ code: registration.supplierCode })).address, undefined);
@@ -482,7 +500,7 @@ test("cadastro e aprovação persistem no MongoDB", { skip: !process.env.TEST_MO
   assert.equal((await db.collection("users").findOne({ username: "bloqueada" })).accountStatus, "pending");
   assert.equal((await db.collection("suppliers").findOne({ code: registration.supplierCode })).email, "empresa@example.test");
   const department = await (await request("/api/departments", "POST", { name: "Engenharia" }, buyerToken)).json();
-  const applicant = { username: "solicitante", email: "solicitante@example.test", displayName: "Pessoa Exemplo", password: "senha longa segura", role: "solicitador", departmentIds: [department.id] };
+  const applicant = { username: "solicitante", email: "solicitante@example.test", displayName: "Pessoa Exemplo", password: "SenhaSegura1!", role: "solicitador", departmentIds: [department.id] };
   const [signup, removal] = await Promise.all([
     request("/api/register", "POST", applicant),
     fetch(`${base}/api/departments/${department.id}`, { method: "DELETE", headers: { Authorization: `Bearer ${buyerToken}` } })

@@ -3,7 +3,7 @@
 const readline = require("node:readline");
 const { Writable } = require("node:stream");
 const { connectDatabase } = require("./db");
-const { hashPassword } = require("./auth");
+const { hashPassword, isStrongPassword } = require("./auth");
 const { transaction, validateDepartmentIds, reserveDepartments } = require("./departments");
 const { reserveRecord } = require("./catalog-links");
 const { normalizeEmail } = require("./password-reset");
@@ -27,13 +27,13 @@ async function main() {
     process.stdout.write("E-mail da conta: ");
     email = normalizeEmail(await new Promise((resolve) => prompt.question("", resolve)));
     muted = true;
-    process.stdout.write("Senha (mínimo 12 caracteres): ");
+    process.stdout.write("Senha (mínimo 8 caracteres, com letras, números e símbolos): ");
     password = await new Promise((resolve) => prompt.question("", resolve));
     process.stdout.write("\nConfirme a senha: ");
     confirmation = await new Promise((resolve) => prompt.question("", resolve));
   } finally { prompt.close(); }
   process.stdout.write("\n");
-  if (password.length < 12 || password.length > 128) throw new Error("A senha deve ter entre 12 e 128 caracteres.");
+  if (!isStrongPassword(password)) throw new Error("A senha deve ter de 8 a 128 caracteres e incluir letras, números e símbolos.");
   if (password !== confirmation) throw new Error("As senhas não coincidem.");
   const { client, db } = await connectDatabase();
   try {

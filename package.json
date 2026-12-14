@@ -19,7 +19,6 @@
     "helmet": "^8.0.0",
     "mongodb": "^6.13.0",
     "multer": "^2.0.2",
-    "nodemailer": "10.6.3",
     "pdfjs-dist": "4.10.38",
     "yauzl": "3.4.0"
   },

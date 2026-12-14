@@ -74,7 +74,7 @@ function catalog(db) {
         const itemId = item.tenderItemId || item.catalogItemId;
         const key = `${order.departmentId}:${itemId}`;
         const returned = item.quantidade_devolvida === undefined ? 0 : storedQuantity(item.quantidade_devolvida, true);
-        const amount = order.status === "indeferido"
+        const amount = ["indeferido", "cancelado"].includes(order.status)
           ? (item.quantidade_entregue === undefined ? 0 : storedQuantity(item.quantidade_entregue, true)) +
             (item.quantidade_cancelada === undefined ? 0 : storedQuantity(item.quantidade_cancelada, true)) - returned
           : storedQuantity(item.quantidade) - returned;
@@ -193,7 +193,31 @@ function catalog(db) {
         }
       }
     }
+    const linkedSupplierIds = new Set(entries.filter((entry) => entry.supplierId).map((entry) => entry.supplierId));
+    const previousAtas = new Map((Array.isArray(existing?.atas) ? existing.atas : [])
+      .filter((ata) => ata && typeof ata.supplierId === "string" && typeof ata.expiresOn === "string")
+      .map((ata) => [ata.supplierId, ata.expiresOn]));
+    let atas;
+    if (body?.atas === undefined) {
+      atas = [...linkedSupplierIds].map((supplierId) => ({
+        supplierId, expiresOn: previousAtas.get(supplierId) || ""
+      }));
+    } else {
+      if (!Array.isArray(body.atas) || body.atas.length !== linkedSupplierIds.size) {
+        throw fail(400, "Informe uma data de ATA para cada empresa vencedora.");
+      }
+      const seenSuppliers = new Set();
+      atas = body.atas.map((ata) => {
+        if (!ata || typeof ata.supplierId !== "string" || !linkedSupplierIds.has(ata.supplierId) ||
+            seenSuppliers.has(ata.supplierId) || typeof ata.expiresOn !== "string") {
+          throw fail(400, "As empresas e datas das ATAs são inválidas.");
+        }
+        seenSuppliers.add(ata.supplierId);
+        return { supplierId: ata.supplierId, expiresOn: ata.expiresOn === "" ? "" : expirationDate(ata.expiresOn) };
+      });
+    }
     return { name: title, expiresOn, items: entries, limitsByDepartment, departmentIds,
+      atas,
       incompleta: limitsByDepartment && entries.some((entry) => entry.supplierId && !entry.allocations.length) };
   };
   const isIncomplete = (tender) => tender.limitsByDepartment === true && tender.incompleta;
@@ -215,6 +239,7 @@ function catalog(db) {
     ...(tender.expiresOn ? { expiresOn: tender.expiresOn } : {}),
     limitsByDepartment: tender.limitsByDepartment === true,
     departmentIds: tender.departmentIds || [],
+    atas: tender.atas || [],
     canCreateOrders: canCreateOrders(tender),
     ...(isIncomplete(tender) ? { incompleta: true } : {}),
     items: tender.items.map((entry) => ({
@@ -222,7 +247,8 @@ function catalog(db) {
       allocations: entry.allocations.map((allocation) => ({ ...allocation, limit: allocation.limit / 1000 }))
     }))
   });
-  const validateOrder = async (fields, raw, user, session, previous, reserve = !previous || previous.status !== "indeferido") => {
+  const validateOrder = async (fields, raw, user, session, previous,
+    reserve = !previous || !["indeferido", "cancelado"].includes(previous.status)) => {
     const tenderId = previous ? previous.tenderId : raw.tenderId;
     const departmentId = previous ? previous.departmentId : raw.departmentId;
     if (previous && (raw.tenderId !== tenderId || raw.departmentId !== departmentId)) {
@@ -441,8 +467,14 @@ function catalog(db) {
       const permitted = req.session.role === "solicitador" ? req.session.departmentIds : null;
       const visible = all.filter((tender) => !permitted ||
         (matchingTenderDepartments(tender, permitted).length > 0 && !isIncomplete(tender)));
+      const orderTenders = new Set(visible.length
+        ? (await orders.find({ tenderId: { $in: visible.map((tender) => tender.id) } }, { projection: { tenderId: 1 } }).toArray())
+          .map((order) => order.tenderId)
+        : []);
       res.json(visible.map((tender) => {
         const result = publicTender(tender);
+        result.hasOrders = orderTenders.has(tender.id);
+        if (req.session.role === "solicitador") delete result.atas;
         if (!permitted) return result;
         const departments = matchingTenderDepartments(tender, permitted);
         return {

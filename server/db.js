@@ -47,7 +47,8 @@ async function connectDatabase() {
       db.collection("notificationReads").createIndex({ username: 1, eventId: 1 }, { unique: true }),
       db.collection("exemptionDocuments").createIndex({ orderId: 1 }),
       db.collection("sessions").createIndex({ tokenHash: 1 }, { unique: true }),
-      db.collection("sessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+      db.collection("sessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+      db.collection("passwordResetRequests").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
     ]);
     return { client, db };
   } catch (error) {

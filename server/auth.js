@@ -21,4 +21,9 @@ function hashToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-module.exports = { hashPassword, verifyPassword, hashToken };
+function isStrongPassword(password) {
+  return typeof password === "string" && password.length >= 8 && password.length <= 128 &&
+    /\p{L}/u.test(password) && /\p{N}/u.test(password) && /[\p{P}\p{S}]/u.test(password);
+}
+
+module.exports = { hashPassword, verifyPassword, hashToken, isStrongPassword };

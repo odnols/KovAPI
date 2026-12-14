@@ -12,7 +12,7 @@ const participationUpdate = (session) => ({
 const following = (order, session) => !(order.notificationMuted || []).includes(session.username) &&
   ((order.notificationFollowers || []).includes(session.username) ||
     (session.role === "fornecedor" && order.codigo_fornecedor === session.supplierCode &&
-      ["em aberto", "concluido"].includes(order.status)));
+      ["em aberto", "concluido", "cancelado"].includes(order.status)));
 const visibleEvents = (order, session) => {
   const comments = order.comentarios || [];
   const key = followKey(session.username);

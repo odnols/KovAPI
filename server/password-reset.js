@@ -1,9 +1,8 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const nodemailer = require("nodemailer");
 const { rateLimit } = require("express-rate-limit");
-const { hashPassword, hashToken } = require("./auth");
+const { hashToken } = require("./auth");
 const { fail, transaction } = require("./departments");
 
 function normalizeEmail(value) {
@@ -17,90 +16,107 @@ function normalizeEmail(value) {
   return email;
 }
 
-function createResetMailer(env = process.env) {
-  const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM, PUBLIC_SITE_URL } = env;
-  if (![SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM, PUBLIC_SITE_URL].every(Boolean)) return null;
-  const port = Number(SMTP_PORT);
-  let base;
-  try { base = new URL(PUBLIC_SITE_URL); } catch { throw new Error("PUBLIC_SITE_URL inválida."); }
-  const local = ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
-  if (!Number.isInteger(port) || port < 1 || port > 65535 ||
-      !(base.protocol === "https:" || (local && base.protocol === "http:")) ||
-      base.username || base.password || base.search || base.hash) {
-    throw new Error("Configure SMTP_PORT e PUBLIC_SITE_URL válidos; a URL pública deve usar HTTPS.");
-  }
-  normalizeEmail(SMTP_FROM);
-  base.pathname = `${base.pathname.replace(/\/+$/, "")}/`;
-  const target = new URL("pages/redefinir-senha.html", base);
-  const transport = nodemailer.createTransport({
-    host: SMTP_HOST, port, secure: port === 465, requireTLS: port !== 465,
-    auth: { user: SMTP_USER, pass: SMTP_PASSWORD }
-  });
-  return {
-    async send(email, token) {
-      const link = new URL(target);
-      link.hash = `token=${token}`;
-      await transport.sendMail({
-        from: SMTP_FROM, to: email, subject: "Redefinição de senha - Kova",
-        text: `Para redefinir sua senha, acesse o link abaixo em até 30 minutos. Ele pode ser usado apenas uma vez.\n\n${link.href}\n\nSe você não solicitou a redefinição, ignore esta mensagem.`
-      });
-    }
-  };
-}
-
-function mountPasswordReset(app, db, wrap, mailer) {
+function mountPasswordReset(app, db, wrap, authenticate, allow) {
   const users = db.collection("users");
+  const requests = db.collection("passwordResetRequests");
+  const notifications = db.collection("userNotifications");
   const limiter = () => rateLimit({
     windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: true, legacyHeaders: false,
     message: { error: "Muitas tentativas. Tente novamente mais tarde." }
   });
   app.post("/api/password-reset/request", limiter(), wrap(async (req, res) => {
     const email = normalizeEmail(req.body?.email);
-    if (!mailer) throw fail(503, "O envio de e-mail não está configurado. Entre em contato com o administrador.");
-    const user = await users.findOne({ emailKey: email });
-    const message = { message: "Se houver uma conta habilitada com esse e-mail, enviaremos um link de redefinição." };
-    if (!user || (user.accountStatus !== undefined && user.accountStatus !== "approved")) return res.json(message);
+    const user = await users.findOne({ emailKey: email,
+      $or: [{ accountStatus: "approved" }, { accountStatus: { $exists: false } }] });
+    const message = { message: "Se houver uma conta aprovada com esse e-mail, a solicitação ficará disponível para análise de um comprador." };
+    if (!user) return res.json(message);
     const now = new Date();
-    if (user.passwordResetSentAt && now - new Date(user.passwordResetSentAt) < 60000) return res.json(message);
-    const token = crypto.randomBytes(32).toString("hex");
-    const tokenHash = hashToken(token);
-    const filter = { username: user.username, emailKey: email,
-      passwordResetSentAt: user.passwordResetSentAt === undefined ? { $exists: false } : user.passwordResetSentAt,
-      accountStatus: user.accountStatus === undefined ? { $exists: false } : "approved" };
-    const updated = await users.findOneAndUpdate(filter, { $set: {
-      passwordResetHash: tokenHash, passwordResetExpiresAt: new Date(now.getTime() + 30 * 60 * 1000), passwordResetSentAt: now
-    } }, { returnDocument: "after" });
-    if (!updated) return res.json(message);
+    const previous = await requests.findOne({ _id: user.username });
+    if (previous && ["pending", "approved"].includes(previous.status) && previous.expiresAt > now) {
+      return res.json({ ...message, ticketId: previous.id, code: previous.code, status: previous.status, expiresAt: previous.expiresAt });
+    }
+    if (user.passwordResetRequestedAt && now - new Date(user.passwordResetRequestedAt) < 60000) return res.json(message);
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const code = Array.from({ length: 12 }, () => alphabet[crypto.randomInt(alphabet.length)]).join("");
+    const ticket = {
+      id: crypto.randomUUID(), username: user.username, displayName: user.displayName || user.username,
+      email, code, codeHash: hashToken(code), status: "pending", requestedAt: now,
+      expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000)
+    };
+    let requestCreated = false;
     try {
-      await mailer.send(email, token);
-    } catch (error) {
-      await users.updateOne({ username: user.username, passwordResetHash: tokenHash }, {
-        $unset: { passwordResetHash: "", passwordResetExpiresAt: "", passwordResetSentAt: "" }
+      await transaction(db, async (session) => {
+        const currentUser = await users.updateOne({ username: user.username, emailKey: email,
+          $or: [{ accountStatus: "approved" }, { accountStatus: { $exists: false } }] },
+        { $set: { passwordResetRequestedAt: now } }, { session });
+        if (!currentUser.matchedCount) return;
+        await requests.findOneAndUpdate({ _id: user.username }, { $set: ticket }, { upsert: true, returnDocument: "after", session });
+        const buyers = await users.find({ role: { $in: ["comprador", "administrador"] },
+          $or: [{ accountStatus: "approved" }, { accountStatus: { $exists: false } }] },
+        { projection: { _id: 0, username: 1 }, session }).toArray();
+        if (buyers.length) {
+          await notifications.insertOne({
+            id: crypto.randomUUID(), type: "passwordReset", ticketId: ticket.id, username: user.username,
+            displayName: ticket.displayName, createdAt: now, notifiedTo: buyers.map((buyer) => buyer.username)
+          }, { session });
+        }
+        requestCreated = true;
       });
-      console.error("Falha ao enviar e-mail de redefinição.", { code: error.code || "SMTP_ERROR" });
-      throw fail(503, "Não foi possível enviar o e-mail. Tente novamente mais tarde.");
+    } catch (error) {
+      if (error.code !== 11000) throw error;
+      const concurrent = await requests.findOne({ _id: user.username });
+      if (!concurrent || !["pending", "approved"].includes(concurrent.status) || concurrent.expiresAt <= now) throw error;
+      return res.json({ ...message, ticketId: concurrent.id, code: concurrent.code, status: concurrent.status, expiresAt: concurrent.expiresAt });
     }
-    res.json(message);
+    if (!requestCreated) return res.json(message);
+    const saved = await requests.findOne({ _id: user.username });
+    if (!saved || !["pending", "approved"].includes(saved.status) || saved.expiresAt <= now) return res.json(message);
+    res.json({ ...message, ticketId: saved.id, code: saved.code, status: saved.status, expiresAt: saved.expiresAt });
   }));
-  app.post("/api/password-reset/confirm", limiter(), wrap(async (req, res) => {
-    const { token, password } = req.body || {};
-    if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token) ||
-        typeof password !== "string" || password.length < 12 || password.length > 128) {
-      throw fail(400, "Informe um link válido e uma senha de 12 a 128 caracteres.");
+
+  app.get("/api/password-reset/requests", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const items = await requests.find({
+      status: { $in: ["pending", "approved"] }, expiresAt: { $gt: new Date() }
+    }, { projection: { _id: 0, id: 1, username: 1, displayName: 1, email: 1, code: 1, status: 1, requestedAt: 1, approvedAt: 1, expiresAt: 1 } })
+      .sort({ requestedAt: 1 }).toArray();
+    res.json(items);
+  }));
+  app.patch("/api/password-reset/requests/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
+    const { decision, confirmationCode } = req.body || {};
+    if (!["approved", "rejected"].includes(decision)) throw fail(400, "Selecione aprovar ou recusar a solicitação.");
+    if (decision === "approved" && (typeof confirmationCode !== "string" || !/^[A-HJ-NP-Z2-9]{12}$/i.test(confirmationCode.trim()))) {
+      throw fail(400, "Informe o código que o solicitante comunicou pessoalmente.");
     }
-    const passwordHash = await hashPassword(password);
+    const now = new Date();
     await transaction(db, async (session) => {
-      const user = await users.findOneAndUpdate({
-        passwordResetHash: hashToken(token), passwordResetExpiresAt: { $gt: new Date() },
-        $or: [{ accountStatus: "approved" }, { accountStatus: { $exists: false } }]
-      }, { $set: { passwordHash }, $unset: {
-        passwordResetHash: "", passwordResetExpiresAt: "", passwordResetSentAt: ""
-      } }, { returnDocument: "after", session });
-      if (!user) throw fail(400, "Link inválido, expirado ou já utilizado.");
-      await db.collection("sessions").deleteMany({ username: user.username }, { session });
+      const ticket = await requests.findOne({ id: req.params.id, status: "pending", expiresAt: { $gt: now } }, { session });
+      if (!ticket) throw fail(404, "Solicitação não encontrada, expirada ou já analisada.");
+      const user = await users.findOne({ username: ticket.username,
+        $or: [{ accountStatus: "approved" }, { accountStatus: { $exists: false } }] }, { session });
+      if (!user) throw fail(409, "A conta não está mais disponível para redefinição.");
+      if (decision === "approved") {
+        const expected = Buffer.from(hashToken(confirmationCode.trim().toUpperCase()));
+        if (typeof ticket.codeHash !== "string" || !/^[a-f0-9]{64}$/.test(ticket.codeHash) ||
+            !crypto.timingSafeEqual(expected, Buffer.from(ticket.codeHash))) {
+          throw fail(400, "O código informado não corresponde à solicitação.");
+        }
+      }
+      const result = await requests.updateOne({ id: ticket.id, status: "pending" }, {
+        $set: { status: decision, ...(decision === "approved"
+          ? { approvedAt: now, approvedBy: req.session.username }
+          : { rejectedAt: now, rejectedBy: req.session.username }) },
+        ...(decision === "rejected" ? { $unset: { code: "", codeHash: "" } } : {})
+      }, { session });
+      if (!result.matchedCount) throw fail(409, "A solicitação já foi analisada por outro comprador.");
+      if (decision === "approved") {
+        await users.updateOne({ username: ticket.username }, { $set: { mustChangePassword: true } }, { session });
+        await db.collection("sessions").deleteMany({ username: ticket.username }, { session });
+      }
     });
-    res.json({ message: "Senha redefinida. Entre novamente com a nova senha." });
+    res.json({ message: decision === "approved" ? "Redefinição aprovada." : "Solicitação recusada." });
   }));
+  app.post("/api/password-reset/confirm", limiter(), (req, res) =>
+    res.status(410).json({ error: "A redefinição agora exige aprovação de um comprador. Solicite-a pela tela de login." }));
 }
 
-module.exports = { normalizeEmail, createResetMailer, mountPasswordReset };
+module.exports = { normalizeEmail, mountPasswordReset };
