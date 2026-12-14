@@ -29,7 +29,7 @@ function fakeDatabase() {
       id: `PED-00000${index + 1}`, codigo_fornecedor: character.repeat(16), versao: 1, status: "em aberto", data: "2026-12-03", data_entrega: "2026-12-14", tipo_documento: "AF", AF: "42",
       comentarios: [{ texto: "privado", autor: "bia", data: new Date().toISOString() }]
     })),
-    invoices: [], cancellationAttachments: [], exemptionDocuments: [], notificationReads: [], userNotifications: [], passwordResetRequests: [],
+    invoices: [], issuedDocuments: [], cancellationAttachments: [], exemptionDocuments: [], notificationReads: [], userNotifications: [], passwordResetRequests: [],
     deliveryLocations: [{ id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", name: "Local" }], counters: [{ _id: "orders", value: 2 }],
     departments: [
       { id: departmentA, name: "Compras", nameKey: "compras", revision: 0 },
@@ -86,6 +86,11 @@ function fakeDatabase() {
       async countDocuments(query) { return items.filter((item) => matches(item, query)).length; },
       async insertOne(item) {
         checkCodes(null, item.codigos_documento);
+        if (name === "issuedDocuments" && items.some((existing) => existing._id === item._id)) {
+          const error = new Error("duplicate key");
+          error.code = 11000;
+          throw error;
+        }
         if (name === "suppliers" && items.some((existing) => existing.code === item.code)) {
           const error = new Error("duplicate key");
           error.code = 11000;
@@ -101,7 +106,7 @@ function fakeDatabase() {
           error.code = 11000;
           throw error;
         }
-        const _id = new ObjectId();
+        const _id = item._id === undefined ? new ObjectId() : item._id;
         items.push({ ...item, _id });
         return { insertedId: _id };
       },
@@ -950,6 +955,36 @@ test("uso geral compartilha o saldo anterior e protege a troca para limites por 
   const generalUpdate = await request("/api/tenders/tender", { method: "PUT", token: buyer, body: edit });
   assert.equal(generalUpdate.status, 200);
   assert.equal((await generalUpdate.json()).items[0].allocations.length, 2);
+});
+
+test("número do pregão pode ser criado, editado e removido preservando clientes antigos", async (t) => {
+  const { request, token } = await setup(t);
+  const buyer = token("2");
+  const body = {
+    name: "Pregão manual", expiresOn: "2099-12-31",
+    items: [{ itemId: "item", lot: 1, number: 1, winnerMode: "item", supplierId: "supplier", price: 3, brand: "Marca", total: 10 }]
+  };
+  const create = await request("/api/tenders", { method: "POST", token: buyer, body: { ...body, number: " 010/2026 " } });
+  assert.equal(create.status, 201);
+  const created = await create.json();
+  assert.equal(created.number, "010/2026");
+  const path = `/api/tenders/${created.id}`;
+  const updateBody = { ...body, items: created.items };
+  const edit = (value) => request(path, { method: "PUT", token: buyer, body: value });
+  for (const number of ["123", "10/26", "a/2026", null]) {
+    assert.equal((await edit({ ...updateBody, number })).status, 400);
+  }
+  const changed = await edit({ ...updateBody, number: "011/2026" });
+  assert.equal(changed.status, 200);
+  assert.equal((await changed.json()).number, "011/2026");
+  const legacy = await edit(updateBody);
+  assert.equal(legacy.status, 200);
+  assert.equal((await legacy.json()).number, "011/2026");
+  const listed = await (await request("/api/tenders", { token: buyer })).json();
+  assert.equal(listed.find((tender) => tender.id === created.id).number, "011/2026");
+  const cleared = await edit({ ...updateBody, number: "" });
+  assert.equal(cleared.status, 200);
+  assert.equal((await cleared.json()).number, undefined);
 });
 
 test("novo pregão usa saldo geral por padrão sem exigir alocações", async (t) => {
@@ -2510,6 +2545,60 @@ test("aprovação não cancela itens entregues enquanto a solicitação aguardav
     body: { versao: 4, decision: "aprovado", releaseBalance: true } });
   assert.equal(approval.status, 409);
   assert.match((await approval.json()).error, /quantidade disponível mudou/i);
+});
+
+test("PDF da AF/OS é acessível somente aos autorizados e pode ser removido pelo comprador", async (t) => {
+  const { request, token, records } = await setup(t);
+  const buyer = token("2"), requester = token("1"), supplier = token("3");
+  Object.assign(records.orders[0], { departmentId: departmentC, identificado: true });
+  Object.assign(records.orders[1], { departmentId: departmentB, identificado: true, tipo_documento: "OS" });
+  const path = "/api/orders/PED-000001/issued-document";
+  const pdf = new FormData();
+  pdf.append("file", new Blob(["%PDF-1.4\nconteúdo"]), "af.pdf");
+  const invalid = new FormData();
+  invalid.append("file", new Blob(["não é PDF"]), "af.pdf");
+  assert.equal((await request(path, { method: "POST", token: buyer, body: invalid })).status, 400);
+  const tooLarge = new FormData();
+  tooLarge.append("file", new Blob([Buffer.alloc(5 * 1024 * 1024 + 1)]), "af.pdf");
+  assert.equal((await request(path, { method: "POST", token: buyer, body: tooLarge })).status, 400);
+  assert.equal((await request(path, { method: "POST", token: supplier, body: pdf })).status, 403);
+  assert.equal((await request(path, { method: "POST", token: requester, body: pdf })).status, 403);
+  assert.equal((await request(path, { method: "POST", token: buyer, body: pdf })).status, 201);
+  assert.equal(records.issuedDocuments.length, 1);
+  assert.equal((await request(path, { method: "POST", token: buyer, body: pdf })).status, 409);
+  for (const user of [buyer, requester, supplier]) {
+    assert.equal((await (await request(path, { token: user })).json()).filename, "af.pdf");
+    const response = await request(`${path}/file`, { token: user });
+    assert.equal(response.headers.get("content-type"), "application/pdf");
+    assert.match(await response.text(), /^%PDF-/);
+  }
+  assert.equal((await request(path)).status, 401);
+  assert.equal((await request("/api/orders/PED-000002/issued-document", { token: requester })).status, 404);
+  assert.equal((await request("/api/orders/PED-000002/issued-document", { token: supplier })).status, 404);
+  assert.equal((await request("/api/orders/PED-000002/issued-document/file", { token: supplier })).status, 404);
+  assert.equal((await request(path, { method: "DELETE", token: supplier })).status, 403);
+  assert.equal((await request(path, { method: "DELETE", token: requester })).status, 403);
+  assert.equal((await request(path, { method: "DELETE", token: buyer })).status, 204);
+  assert.equal(records.issuedDocuments.length, 0);
+  assert.equal(await (await request(path, { token: requester })).json(), null);
+  assert.equal((await request(`${path}/file`, { token: requester })).status, 404);
+  const osPath = "/api/orders/PED-000002/issued-document";
+  records.users.push({ username: "admin", role: "administrador" });
+  records.sessions.push({ username: "admin", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
+  assert.equal((await request(osPath, { method: "POST", token: token("4"), body: pdf })).status, 201);
+  assert.equal((await request(osPath, { method: "DELETE", token: token("4") })).status, 204);
+});
+
+test("excluir pedido remove PDF da AF do banco", async (t) => {
+  const { request, token, records } = await setup(t);
+  Object.assign(records.orders[0], { departmentId: departmentC, identificado: true });
+  const path = "/api/orders/PED-000001";
+  const pdf = new FormData();
+  pdf.append("file", new Blob(["%PDF-1.4\nconteúdo"]), "af.pdf");
+  assert.equal((await request(`${path}/issued-document`, { method: "POST", token: token("2"), body: pdf })).status, 201);
+  const versao = records.orders[0].versao;
+  assert.equal((await request(path, { method: "DELETE", token: token("2"), body: { versao } })).status, 204);
+  assert.equal(records.issuedDocuments.length, 0);
 });
 
 test("mensagens e anexos exigem acesso ao pedido", async (t) => {

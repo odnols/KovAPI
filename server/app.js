@@ -990,6 +990,7 @@ function createApp(db, origins, trustProxy = 0) {
       if (current.tenderId) await catalogs.lock(current.tenderId, session);
       const result = await orders.deleteOne(filter, { session });
       if (!result.deletedCount) throw fail(409, "Pedido alterado ou removido. Recarregue a página.");
+      await db.collection("issuedDocuments").deleteOne({ _id: current.id }, { session });
       if (current.pedidoPaiId) {
         const parent = await orders.findOne({ id: current.pedidoPaiId, pedidoPai: true }, { session });
         const remaining = (parent?.subPedidos || []).filter((id) => id !== current.id);
@@ -1293,6 +1294,66 @@ function createApp(db, origins, trustProxy = 0) {
     res.json(list.map((invoice) => ({ id: invoice._id.toString(), filename: invoice.filename, numero: invoice.numero, createdAt: invoice.createdAt, autor: invoice.autor })));
   }));
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 1, fieldSize: 1024 } });
+  const issuedDocuments = db.collection("issuedDocuments");
+  const isIssuedDocument = (order) => order && !order.pedidoPai && order.identificado &&
+    ["AF", "OS"].includes(order.tipo_documento) && order.AF;
+  app.get("/api/orders/:id/issued-document", authenticate, wrap(async (req, res) => {
+    if (!isIssuedDocument(await accessibleOrder(req))) throw fail(404, "AF/OS não encontrada.");
+    const file = await issuedDocuments.findOne({ _id: req.params.id }, { projection: { data: 0 } });
+    res.json(file ? { filename: file.filename, createdAt: file.createdAt } : null);
+  }));
+  app.get("/api/orders/:id/issued-document/file", authenticate, wrap(async (req, res) => {
+    if (!isIssuedDocument(await accessibleOrder(req))) throw fail(404, "AF/OS não encontrada.");
+    const file = await issuedDocuments.findOne({ _id: req.params.id });
+    if (!file) throw fail(404, "Documento não encontrado.");
+    res.set({ "Content-Type": "application/pdf", "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff" })
+      .send(Buffer.isBuffer(file.data) ? file.data : file.data.value(true));
+  }));
+  app.post("/api/orders/:id/issued-document", authenticate, allow("comprador"), wrap(async (req, res, next) => {
+    if (!isIssuedDocument(await accessibleOrder(req))) throw fail(404, "AF/OS não encontrada.");
+    next();
+  }), upload.single("file"), wrap(async (req, res) => {
+    const file = req.file;
+    if (!file || !/\.pdf$/i.test(file.originalname) || file.buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
+      throw fail(400, "Envie um arquivo PDF válido.");
+    }
+    const filename = file.originalname.replace(/[\x00-\x1f\x7f/\\]/g, "_").slice(-120);
+    try {
+      await transaction(db, async (session) => {
+        const current = await orders.findOne({ id: req.params.id }, { session });
+        if (!isIssuedDocument(current)) throw fail(404, "AF/OS não encontrada.");
+        if (await issuedDocuments.findOne({ _id: current.id }, { session })) {
+          throw fail(409, "Já existe um PDF anexado. Remova-o antes de enviar outro.");
+        }
+        const updated = await orders.updateOne({ id: current.id, versao: current.versao }, {
+          $push: { comentarios: systemComment(`PDF da ${current.tipo_documento} anexado por ${actor(req.session)}.`, req.session) },
+          $inc: { versao: 1 }, ...participationUpdate(req.session)
+        }, { session });
+        if (!updated.matchedCount) throw fail(409, "Pedido alterado. Atualize a página.");
+        await issuedDocuments.insertOne({ _id: current.id, filename, data: file.buffer,
+          autor: req.session.username, createdAt: new Date() }, { session });
+      });
+    } catch (error) {
+      if (error.code === 11000) throw fail(409, "Já existe um PDF anexado. Remova-o antes de enviar outro.");
+      throw error;
+    }
+    res.status(201).json({ filename });
+  }));
+  app.delete("/api/orders/:id/issued-document", authenticate, allow("comprador"), wrap(async (req, res) => {
+    await transaction(db, async (session) => {
+      const current = await orders.findOne({ id: req.params.id }, { session });
+      if (!isIssuedDocument(current)) throw fail(404, "AF/OS não encontrada.");
+      if (!await issuedDocuments.findOne({ _id: current.id }, { session })) throw fail(404, "Documento não encontrado.");
+      const updated = await orders.updateOne({ id: current.id, versao: current.versao }, {
+        $push: { comentarios: systemComment(`PDF da ${current.tipo_documento} removido por ${actor(req.session)}.`, req.session) },
+        $inc: { versao: 1 }, ...participationUpdate(req.session)
+      }, { session });
+      if (!updated.matchedCount) throw fail(409, "Pedido alterado. Atualize a página.");
+      const deleted = await issuedDocuments.deleteOne({ _id: current.id }, { session });
+      if (!deleted.deletedCount) throw fail(409, "Documento alterado. Atualize a página.");
+    });
+    res.status(204).end();
+  }));
   const cancellationAttachments = db.collection("cancellationAttachments");
   app.get("/api/orders/:id/cancellation-attachments", authenticate, wrap(async (req, res) => {
     if (!await accessibleOrder(req)) throw fail(404, "Pedido não encontrado.");

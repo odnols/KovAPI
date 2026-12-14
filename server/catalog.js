@@ -96,6 +96,14 @@ function catalog(db) {
   const validateTender = async (body, session, existingId) => {
     const title = name(body?.name);
     const expiresOn = expirationDate(body?.expiresOn);
+    let number;
+    if (body?.number !== undefined) {
+      if (typeof body.number !== "string" ||
+          (body.number.trim() && !/^\d{1,20}\/\d{4}$/.test(body.number.trim()))) {
+        throw fail(400, "Informe o número do pregão no formato número/ano.");
+      }
+      number = body.number.trim();
+    }
     if (!Array.isArray(body?.items) || !body.items.length || body.items.length > 1000) {
       throw fail(400, "Informe entre 1 e 1000 itens na licitação.");
     }
@@ -216,7 +224,7 @@ function catalog(db) {
         return { supplierId: ata.supplierId, expiresOn: ata.expiresOn === "" ? "" : expirationDate(ata.expiresOn) };
       });
     }
-    return { name: title, expiresOn, items: entries, limitsByDepartment, departmentIds,
+    return { name: title, ...(number !== undefined ? { number } : {}), expiresOn, items: entries, limitsByDepartment, departmentIds,
       atas,
       incompleta: limitsByDepartment && entries.some((entry) => entry.supplierId && !entry.allocations.length) };
   };

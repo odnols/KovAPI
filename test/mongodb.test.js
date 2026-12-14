@@ -43,6 +43,34 @@ test("código de fornecedor é único e permanece igual sob geração concorrent
   assert.equal(await db.collection("suppliers").countDocuments({ shareCode: old }), 0);
 });
 
+test("PDF da AF persiste no MongoDB e não aceita anexos concorrentes", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
+  process.env.MONGODB_URI = process.env.TEST_MONGODB_URI;
+  process.env.MONGODB_DB = `kova_test_${crypto.randomUUID().replace(/-/g, "")}`;
+  const { client, db } = await connectDatabase();
+  t.after(async () => { await db.dropDatabase(); await client.close(); });
+  const buyer = "2".repeat(64);
+  await db.collection("users").insertOne({ username: "bia", role: "comprador" });
+  await db.collection("sessions").insertOne({ username: "bia", tokenHash: hashToken(buyer), expiresAt: new Date(Date.now() + 60000) });
+  await db.collection("orders").insertOne({ id: "PED-1", identificado: true, tipo_documento: "AF", AF: "1",
+    versao: 1, status: "em aberto", comentarios: [] });
+  const server = createApp(db, ["http://localhost:5500"]).listen(0);
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}/api/orders/PED-1/issued-document`;
+  const headers = { Authorization: `Bearer ${buyer}` };
+  const upload = () => {
+    const form = new FormData();
+    form.append("file", new Blob(["%PDF-1.4\nconteúdo"]), "af.pdf");
+    return fetch(url, { method: "POST", headers, body: form });
+  };
+  const responses = await Promise.all([upload(), upload()]);
+  assert.deepEqual(responses.map((response) => response.status).sort(), [201, 409]);
+  assert.equal(await db.collection("issuedDocuments").countDocuments({ _id: "PED-1" }), 1);
+  assert.match(await (await fetch(`${url}/file`, { headers })).text(), /^%PDF-/);
+  assert.equal((await fetch(url, { method: "DELETE", headers })).status, 204);
+  assert.equal(await db.collection("issuedDocuments").countDocuments({ _id: "PED-1" }), 0);
+});
+
 test("exclusão concorrente de fornecedor não deixa pregão sem vínculo", { skip: !process.env.TEST_MONGODB_URI }, async (t) => {
   process.env.MONGODB_URI = process.env.TEST_MONGODB_URI;
   process.env.MONGODB_DB = `kova_test_${crypto.randomUUID().replace(/-/g, "")}`;
