@@ -436,6 +436,47 @@ test("exclusão de pedido aceita qualquer status e mantém proteções de regist
   assert.equal(await availability(), 1000000);
 });
 
+test("compradores excluem dispensa aprovada e vínculos somente sem registros protegidos", async (t) => {
+  const { request, records, token } = await setup(t);
+  const parent = { id: "PED-DISPENSA", origem: "dispensa", status: "aprovado", versao: 3, itens: [{ quantidade_entregue: 0 }] };
+  const child = { id: "PED-FILHO", dispensaId: parent.id, versao: 2, itens: [{ quantidade_entregue: 0 }] };
+  records.orders.push(parent, child);
+  records.exemptionDocuments.push({ orderId: parent.id }, { orderId: "outro" });
+  records.notificationReads.push({ orderId: parent.id }, { orderId: child.id }, { orderId: "outro" });
+  const remove = (auth, versao) => request(`/api/exemptions/${parent.id}`, { method: "DELETE", token: auth, body: { versao } });
+
+  assert.equal((await remove(token("1"), 3)).status, 403);
+  assert.equal((await remove(token("2"), 0)).status, 400);
+  assert.equal((await remove(token("2"), 2)).status, 409);
+  for (const target of [parent, child]) {
+    target.itens[0].quantidade_entregue = 1;
+    assert.equal((await remove(token("2"), 3)).status, 409);
+    target.itens[0].quantidade_entregue = 0;
+    target.cancelamentos = [{ status: "recusado" }];
+    assert.equal((await remove(token("2"), 3)).status, 409);
+    target.cancelamentos = [];
+    for (const collection of [records.invoices, records.cancellationAttachments]) {
+      collection.push({ orderId: target.id });
+      assert.equal((await remove(token("2"), 3)).status, 409);
+      collection.pop();
+    }
+  }
+  assert.ok(records.orders.includes(parent) && records.orders.includes(child));
+  assert.equal(records.exemptionDocuments.length, 2);
+  assert.equal((await remove(token("2"), 3)).status, 204);
+  assert.equal(records.orders.includes(parent), false);
+  assert.equal(records.orders.includes(child), false);
+  assert.deepEqual(records.exemptionDocuments, [{ orderId: "outro" }]);
+  assert.deepEqual(records.notificationReads, [{ orderId: "outro" }]);
+
+  records.users.push({ username: "admin", role: "administrador" });
+  records.sessions.push({ username: "admin", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
+  records.orders.push({ ...parent, id: "PED-ADMIN", versao: 1 });
+  assert.equal((await request("/api/exemptions/PED-ADMIN", {
+    method: "DELETE", token: token("4"), body: { versao: 1 }
+  })).status, 204);
+});
+
 function examplePdf() {
   const lines = [
     "Pregao Eletronico Registro de Precos n 010/2026",
@@ -1425,7 +1466,7 @@ test("dispensa mista gera AF e OS com desdobros próprios e permite editar AF fi
   const editBody = {
     versao: completed.versao, data: child.data, data_entrega: child.data_entrega,
     descricao: "Papel revisado", fornecedor: child.fornecedor, codigo_fornecedor: child.codigo_fornecedor,
-    AF: "303", tipo_documento: "AF", deliveryLocationId: location, desdobros: [11],
+    AF: "303", tipo_documento: "AF", departmentId: departmentB, deliveryLocationId: location, desdobros: [11],
     itens: [{ descricao: child.itens[0].descricao, quantidade: 2, quantidade_entregue: 2, valor_unitario: 8 }],
     novos_comentarios: []
   };
@@ -1440,8 +1481,12 @@ test("dispensa mista gera AF e OS com desdobros próprios e permite editar AF fi
   assert.equal(updatedChild.status, "concluido");
   assert.equal(updatedChild.completedAt, completed.completedAt);
   assert.equal(updatedChild.AF, "303");
+  assert.equal(updatedChild.departmentId, departmentB);
+  assert.equal(updatedChild.departmentName, "Engenharia");
   assert.deepEqual([updatedChild.total, updatedChild.valor_entregue, updatedChild.valor_aberto], [16, 16, 0]);
   const updatedParent = records.orders.find((order) => order.id === created.id);
+  assert.equal(updatedParent.departmentId, departmentC);
+  assert.equal(records.orders.find((order) => order.id === children[1].id).departmentId, departmentC);
   assert.equal(updatedParent.itens[0].formalizacaoIdentificador, "2026-AF-303");
   assert.equal(updatedParent.itens[0].finalPrice, 8);
   assert.equal(updatedParent.itens[0].descricao, child.itens[0].descricao);
@@ -1451,6 +1496,46 @@ test("dispensa mista gera AF e OS com desdobros próprios e permite editar AF fi
   assert.equal(records.orders.find((order) => order.id === created.id).titulo, "Título corrigido pelo documento");
   assert.ok(records.orders.filter((order) => order.dispensaId === created.id)
     .every((order) => order.titulo === "Título corrigido pelo documento"));
+});
+
+test("alteração de departamento em AF de pregão respeita acesso e saldo do destino", async (t) => {
+  const { request, records, token } = await setup(t);
+  const current = records.orders[0];
+  Object.assign(current, { ...validOrder, id: current.id, versao: 1, status: "em aberto", identificado: true, comentarios: [] });
+  const tender = records.tenders[0];
+  tender.items[0].allocations.push({ departmentId: departmentB, limit: 4000 });
+  const update = (body, bearer = token("2")) => request(`/api/orders/${current.id}`, {
+    method: "PUT", token: bearer, body: { ...validOrder, versao: 1, ...body }
+  });
+  assert.equal((await update({ departmentId: departmentB }, token("1"))).status, 403);
+  const insufficient = await update({ departmentId: departmentB });
+  assert.equal(insufficient.status, 409);
+  assert.match((await insufficient.json()).error, /saldo do departamento/);
+  assert.equal(current.departmentId, departmentC);
+  tender.items[0].allocations[1].limit = 6000;
+  tender.departmentIds = [departmentC];
+  assert.equal((await update({ departmentId: departmentB })).status, 403);
+  tender.departmentIds = [departmentC, departmentB];
+  assert.equal((await update({ departmentId: "desconhecido" })).status, 403);
+  const saved = await update({ departmentId: departmentB });
+  assert.equal(saved.status, 200);
+  const result = await saved.json();
+  assert.equal(result.departmentId, departmentB);
+  assert.equal(result.departmentName, "Engenharia");
+  assert.equal(result.tenderId, "tender");
+  assert.equal(result.itens[0].quantidade, 5);
+});
+
+test("transferência de AF indeferida considera o saldo efetivamente consumido", async (t) => {
+  const { request, records, token } = await setup(t);
+  const current = records.orders[0];
+  Object.assign(current, { ...validOrder, id: current.id, versao: 1, status: "indeferido", identificado: true, comentarios: [] });
+  records.tenders[0].items[0].allocations.push({ departmentId: departmentB, limit: 1000 });
+  const update = () => request(`/api/orders/${current.id}`, { method: "PUT", token: token("2"),
+    body: { ...validOrder, departmentId: departmentB, versao: 1 } });
+  assert.equal((await update()).status, 409);
+  records.tenders[0].items[0].allocations[1].limit = 2000;
+  assert.equal((await update()).status, 200);
 });
 
 test("dispensa salva distribuição e encerra agrupando fornecedores e itens fracassados", async (t) => {
@@ -2743,6 +2828,41 @@ test("redefinição cria ticket, exige aprovação e força troca de senha no pr
   assert.equal((await request("/api/password-reset/confirm", { method: "POST", body: {} })).status, 410);
 });
 
+test("modo de recuperação permite login apenas com username e força troca de senha", async (t) => {
+  const { request, records, token } = await setup(t);
+  Object.assign(records.users[0], {
+    accountStatus: "approved", email: "ana@example.test", emailKey: "ana@example.test",
+    passwordHash: await hashPassword("SenhaAntiga1!")
+  });
+  const ask = (email) => request("/api/password-reset/request", { method: "POST", body: { email } });
+  const requested = await (await ask("ANA@example.test")).json();
+  
+  const approvalPath = `/api/password-reset/requests/${requested.ticketId}`;
+  const approval = await request(approvalPath, {
+    method: "PATCH", token: token("2"), body: { decision: "approved", confirmationCode: requested.code }
+  });
+  assert.equal(approval.status, 200);
+  assert.equal(records.users[0].recoveryMode, true);
+  assert.notEqual(records.users[0].recoveryModeSince, undefined);
+  
+  const loginWithoutPassword = await request("/api/login", { method: "POST", body: { username: "ana", password: "" } });
+  const recoveryLogin = await loginWithoutPassword.json();
+  assert.equal(recoveryLogin.inRecoveryMode, true);
+  assert.equal(recoveryLogin.mustChangePassword, true);
+  
+  const changed = await request("/api/account/password", {
+    method: "POST", token: recoveryLogin.token, body: { password: "NovaSenha3!" }
+  });
+  assert.equal(changed.status, 200);
+  assert.equal(records.users[0].recoveryMode, undefined);
+  assert.equal(records.users[0].recoveryModeSince, undefined);
+  
+  const normalLogin = await request("/api/login", { method: "POST", body: { username: "ana", password: "NovaSenha3!" } });
+  const normalResult = await normalLogin.json();
+  assert.equal(normalResult.inRecoveryMode, false);
+  assert.equal(normalResult.mustChangePassword, false);
+});
+
 test("gestão de e-mail protege administradores e cancela tickets pendentes", async (t) => {
   const { request, records, token } = await setup(t);
   records.users.push({ username: "admin", role: "administrador", emailKey: "admin@example.test", email: "admin@example.test" });
@@ -2762,6 +2882,56 @@ test("gestão de e-mail protege administradores e cancela tickets pendentes", as
   assert.equal((await update("admin", "admin2@example.test", token("4"))).status, 200);
 });
 
+test("bloqueio revoga sessões e impede login, inclusive por recuperação, até desbloquear", async (t) => {
+  const { request, records, token } = await setup(t);
+  Object.assign(records.users[0], { passwordHash: await hashPassword("SenhaAntiga1!"), accountStatus: "approved", recoveryMode: true });
+  records.users.push({ username: "admin", role: "administrador", accountStatus: "approved" });
+  const block = (username, blocked, auth = token("2")) => request(`/api/users/${username}/block`, { method: "PATCH", token: auth, body: { blocked } });
+  assert.equal((await block("ana", "true")).status, 400);
+  assert.equal((await block("ana", true, token("1"))).status, 403);
+  assert.equal((await block("bia", true)).status, 400);
+  assert.equal((await block("admin", true)).status, 403);
+  assert.equal((await block("ana", true)).status, 200);
+  assert.equal(records.sessions.some((session) => session.username === "ana"), false);
+  assert.equal((await request("/api/me", { token: token("1") })).status, 401);
+  records.sessions.push({ username: "ana", tokenHash: hashToken(token("5")), expiresAt: new Date(Date.now() + 60000) });
+  assert.equal((await request("/api/me", { token: token("5") })).status, 401);
+  const login = (password) => request("/api/login", { method: "POST", body: { username: "ana", password } });
+  assert.equal((await login("SenhaAntiga1!")).status, 403);
+  assert.equal((await login("")).status, 403);
+  assert.equal((await (await request("/api/users", { token: token("2") })).json()).find((user) => user.username === "ana").blocked, true);
+  assert.equal((await block("ana", false)).status, 200);
+  assert.equal((await login("SenhaAntiga1!")).status, 200);
+  assert.equal((await request("/api/me", { token: token("1") })).status, 401);
+  assert.equal((await request("/api/me", { token: token("5") })).status, 401);
+});
+
+test("exclusão reserva identidade histórica e remove credenciais e sessões", async (t) => {
+  const { request, records, token } = await setup(t);
+  Object.assign(records.users[0], { passwordHash: await hashPassword("SenhaAntiga1!"), email: "ana@example.test", emailKey: "ana@example.test" });
+  records.passwordResetRequests.push({ username: "ana", code: "SEGREDO" });
+  records.users.push({ username: "admin", role: "administrador", accountStatus: "approved" });
+  const remove = (username, auth = token("2")) => request(`/api/users/${username}`, { method: "DELETE", token: auth });
+  assert.equal((await remove("admin")).status, 403);
+  assert.equal((await remove("bia")).status, 400);
+  assert.equal((await remove("ana", token("1"))).status, 403);
+  assert.equal((await remove("ana")).status, 204);
+  assert.equal((await remove("ana")).status, 404);
+  const deleted = records.users.find((user) => user.username === "ana");
+  assert.equal(deleted.accountStatus, "deleted");
+  assert.equal(deleted.passwordHash, undefined);
+  assert.equal(deleted.email, undefined);
+  assert.equal(records.passwordResetRequests.length, 0);
+  assert.equal((await request("/api/me", { token: token("1") })).status, 401);
+  assert.equal((await request("/api/login", { method: "POST", body: { username: "ana", password: "SenhaAntiga1!" } })).status, 401);
+  assert.equal((await (await request("/api/users", { token: token("2") })).json()).some((user) => user.username === "ana"), false);
+  assert.equal((await request("/api/users/ana", { method: "PATCH", token: token("2"), body: { displayName: "Outra pessoa" } })).status, 404);
+  assert.equal((await request("/api/users/ana/role", { method: "PATCH", token: token("2"), body: { role: "comprador" } })).status, 404);
+  assert.equal((await request("/api/register", { method: "POST", body: {
+    username: "ana", displayName: "Outra Pessoa", email: "outra@example.test", password: "SenhaNova1!", role: "solicitador"
+  } })).status, 409);
+});
+
 test("atualização combinada de usuário salva e-mail e perfil na mesma operação", async (t) => {
   const { request, records, token } = await setup(t);
   const update = (username, body, auth = token("2")) => request(`/api/users/${username}`, { method: "PATCH", token: auth, body });
@@ -2777,7 +2947,7 @@ test("atualização combinada de usuário salva e-mail e perfil na mesma operaç
   const anaResponse = await update("ana", { email: "ANA@example.test", role: "comprador" });
   assert.equal(anaResponse.status, 200);
   assert.deepEqual(await anaResponse.json(), {
-    username: "ana", email: "ana@example.test", role: "comprador", departmentIds: []
+    username: "ana", displayName: "Ana Exemplo", email: "ana@example.test", role: "comprador", departmentIds: []
   });
   assert.equal(records.users.find((user) => user.username === "ana").role, "comprador");
 
@@ -2802,6 +2972,30 @@ test("atualização combinada de usuário salva e-mail e perfil na mesma operaç
   assert.equal(records.users.find((user) => user.username === "bia").email, "bia@example.test");
   assert.deepEqual(records.users.find((user) => user.username === "bia").departmentIds, [departmentA]);
   assert.equal((await update("ana", { email: "sem-permissao@example.test" }, token("3"))).status, 403);
+});
+
+test("alteração do nome de exibição preserva o usuário e protege contas administradoras", async (t) => {
+  const { request, records, token } = await setup(t);
+  records.users.push({ username: "admin", displayName: "Admin", role: "administrador", accountStatus: "approved" });
+  records.sessions.push({ username: "admin", tokenHash: hashToken(token("4")), expiresAt: new Date(Date.now() + 60000) });
+  const update = (username, body, auth = token("2")) => request(`/api/users/${username}`, { method: "PATCH", token: auth, body });
+  for (const displayName of ["", " a ", "x".repeat(121), null, 123]) {
+    assert.equal((await update("ana", { displayName, email: "nao-salvar@example.test" })).status, 400);
+  }
+  assert.equal(records.users[0].displayName, "Ana Exemplo");
+  assert.equal(records.users[0].email, undefined);
+  assert.equal((await update("admin", { displayName: "Novo Admin" })).status, 403);
+  assert.equal((await update("ana", { displayName: "Novo Nome" }, token("3"))).status, 403);
+  const response = await update("ana", { displayName: "  Ana Corrigida  ", email: "ana@example.test" });
+  assert.equal(response.status, 200);
+  const updated = await response.json();
+  assert.equal(updated.username, "ana");
+  assert.equal(updated.displayName, "Ana Corrigida");
+  assert.equal(updated.email, "ana@example.test");
+  assert.equal(records.users[0].username, "ana");
+  assert.equal(records.users[0].displayName, "Ana Corrigida");
+  assert.equal((await (await request("/api/me", { token: token("1") })).json()).displayName, "Ana Corrigida");
+  assert.equal((await update("admin", { displayName: "Admin Corrigido" }, token("4"))).status, 200);
 });
 
 test("alteração de tipo de usuário é restrita e gerenciada por compradores", async (t) => {

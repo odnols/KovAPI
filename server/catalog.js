@@ -258,8 +258,9 @@ function catalog(db) {
   const validateOrder = async (fields, raw, user, session, previous,
     reserve = !previous || !["indeferido", "cancelado"].includes(previous.status)) => {
     const tenderId = previous ? previous.tenderId : raw.tenderId;
-    const departmentId = previous ? previous.departmentId : raw.departmentId;
-    if (previous && (raw.tenderId !== tenderId || raw.departmentId !== departmentId)) {
+    const canChangeDepartment = previous?.identificado && ["AF", "OS"].includes(previous.tipo_documento);
+    const departmentId = previous && !canChangeDepartment ? previous.departmentId : raw.departmentId;
+    if (previous && (raw.tenderId !== tenderId || (!canChangeDepartment && raw.departmentId !== departmentId))) {
       throw fail(400, "A licitação e o departamento do pedido não podem ser alterados.");
     }
     if (user.role === "solicitador" && !(user.departmentIds || []).includes(departmentId)) {
@@ -275,7 +276,7 @@ function catalog(db) {
       throw fail(409, isExpirationDate(tender.expiresOn) ? "A licitação está expirada." : "A licitação não possui data de expiração válida.");
     }
     if (isIncomplete(tender)) throw fail(409, "Distribua os limites de todos os itens antes de usar este pregão.");
-    if (!previous && !departmentHasTenderAccess(tender, departmentId)) {
+    if ((!previous || departmentId !== previous.departmentId) && !departmentHasTenderAccess(tender, departmentId)) {
       throw fail(403, "Este departamento não possui acesso ao pregão.");
     }
     await reserveDepartments(db, [departmentId], session);
@@ -300,7 +301,12 @@ function catalog(db) {
       if (amount < 0) throw fail(400, "A quantidade não pode ser menor que o saldo já devolvido.");
       const limited = tender.limitsByDepartment === true;
       const consumed = limited ? used.byDepartment.get(`${departmentId}:${itemId}`) || 0 : used.byItem.get(itemId) || 0;
-      if (reserve && consumed + amount > (limited ? allocation.limit : entry.total)) {
+      const transferredClosedOrder = previous && !reserve && departmentId !== previous.departmentId;
+      const reservedAmount = transferredClosedOrder
+        ? quantity(fields.itens[index].quantidade_entregue, true) +
+          (old?.quantidade_cancelada === undefined ? 0 : storedQuantity(old.quantidade_cancelada, true)) - returned : amount;
+      if (reservedAmount < 0) throw fail(409, "O saldo de um pedido precisa ser regularizado.");
+      if ((reserve || transferredClosedOrder) && consumed + reservedAmount > (limited ? allocation.limit : entry.total)) {
         throw fail(409, `A quantidade solicitada para ${entry.description} excede ${limited ? "o saldo do departamento" : "o saldo geral da licitação"}.`);
       }
       Object.assign(fields.itens[index], { tenderItemId: itemId, catalogItemId: entry.itemId, descricao: entry.description, unidade: entry.unit });

@@ -109,7 +109,9 @@ function mountPasswordReset(app, db, wrap, authenticate, allow) {
       }, { session });
       if (!result.matchedCount) throw fail(409, "A solicitação já foi analisada por outro comprador.");
       if (decision === "approved") {
-        await users.updateOne({ username: ticket.username }, { $set: { mustChangePassword: true } }, { session });
+        await users.updateOne({ username: ticket.username }, { 
+          $set: { mustChangePassword: true, recoveryMode: true, recoveryModeSince: now } 
+        }, { session });
         await db.collection("sessions").deleteMany({ username: ticket.username }, { session });
       }
     });

@@ -15,6 +15,7 @@ const { catalog } = require("./catalog");
 const { mountSuppliers, supplierContactFields } = require("./suppliers");
 const { reserveRecord, deletionBlockers } = require("./catalog-links");
 const { mountExemptions } = require("./exemptions");
+const { assertOrderDeletable } = require("./order-deletion");
 const { mountImports } = require("./imports");
 const { eventFields, followKey, participationUpdate, mountNotifications } = require("./notifications");
 const { normalizeEmail, mountPasswordReset } = require("./password-reset");
@@ -148,15 +149,20 @@ function createApp(db, origins, trustProxy = 0) {
     }
     const user = await users.findOne({ username: username.trim().toLowerCase() });
     const dummy = `${"0".repeat(32)}:${"0".repeat(128)}`;
-    const passwordMatches = await verifyPassword(password, user ? user.passwordHash : dummy);
+    const passwordMatches = await verifyPassword(password, user?.passwordHash || dummy);
     const resetTicket = !passwordMatches && user?.mustChangePassword ? await passwordResetRequests.findOne({
       username: user.username, status: "approved", codeHash: hashToken(password.toUpperCase()), expiresAt: { $gt: new Date() }
     }) : null;
-    if ((!passwordMatches && !resetTicket) || !user) {
+    
+    const inRecoveryMode = user?.recoveryMode === true;
+    const recoveryLogin = inRecoveryMode && !passwordMatches && !password;
+    
+    if ((!passwordMatches && !resetTicket && !recoveryLogin) || !user) {
       return res.status(401).json({ error: "Usuário ou senha inválidos." });
     }
     if (user.accountStatus === "pending") return res.status(403).json({ error: "Sua conta aguarda aprovação de um comprador." });
     if (user.accountStatus === "rejected") return res.status(403).json({ error: "Seu cadastro não foi aprovado. Entre em contato com um comprador." });
+    if (user.blocked === true) return res.status(403).json({ error: "Sua conta está bloqueada. Entre em contato com um comprador." });
     if (user.accountStatus !== undefined && user.accountStatus !== "approved") {
       return res.status(403).json({ error: "Conta indisponível. Entre em contato com um comprador." });
     }
@@ -165,8 +171,15 @@ function createApp(db, origins, trustProxy = 0) {
     }
     const token = crypto.randomBytes(32).toString("hex");
     const expiresAt = new Date(Date.now() + 8 * 60 * 60 * 1000);
-    await sessions.insertOne({ tokenHash: hashToken(token), username: user.username, expiresAt });
-    res.json({ token, username: user.username, role: user.role, expiresAt, mustChangePassword: Boolean(user.mustChangePassword) });
+    await sessions.insertOne({ tokenHash: hashToken(token), username: user.username, expiresAt, sessionVersion: user.sessionVersion || 0 });
+    res.json({ 
+      token, 
+      username: user.username, 
+      role: user.role, 
+      expiresAt, 
+      mustChangePassword: Boolean(user.mustChangePassword),
+      inRecoveryMode: inRecoveryMode
+    });
   }));
   const identify = wrap(async (req, res, next) => {
     const match = /^Bearer ([a-f0-9]{64})$/.exec(req.get("authorization") || "");
@@ -175,7 +188,8 @@ function createApp(db, origins, trustProxy = 0) {
     const session = await sessions.findOne({ tokenHash: hashToken(match[1]), expiresAt: { $gt: new Date() } });
     if (!session) return res.status(401).json({ error: "Sessão expirada. Entre novamente." });
     const user = await users.findOne({ username: session.username });
-    if (!user || (user.accountStatus !== undefined && user.accountStatus !== "approved") ||
+    if (!user || user.blocked === true || (session.sessionVersion || 0) !== (user.sessionVersion || 0) ||
+      (user.accountStatus !== undefined && user.accountStatus !== "approved") ||
       !["solicitador", "comprador", "administrador", "fornecedor"].includes(user.role) ||
       (user.role === "fornecedor" && !/^[a-f0-9]{16}$/.test(user.supplierCode || ""))) {
       return res.status(401).json({ error: "Conta inválida. Entre novamente." });
@@ -206,7 +220,7 @@ function createApp(db, origins, trustProxy = 0) {
     const passwordHash = await hashPassword(password);
     await transaction(db, async (session) => {
       const updated = await users.updateOne({ username: req.session.username, mustChangePassword: true }, {
-        $set: { passwordHash }, $unset: { mustChangePassword: "" }
+        $set: { passwordHash }, $unset: { mustChangePassword: "", recoveryMode: "", recoveryModeSince: "" }
       }, { session });
       if (!updated.matchedCount) throw fail(409, "A senha já foi alterada. Entre novamente.");
       await passwordResetRequests.updateOne({ _id: req.session.username, status: "approved" }, {
@@ -350,33 +364,74 @@ function createApp(db, origins, trustProxy = 0) {
     }));
   }));
   app.get("/api/users", authenticate, allow("comprador"), wrap(async (req, res) => {
-    const all = await users.find({}, { projection: {
-      _id: 0, username: 1, displayName: 1, email: 1, role: 1, accountStatus: 1, departmentIds: 1
+    const all = await users.find({ accountStatus: { $ne: "deleted" } }, { projection: {
+      _id: 0, username: 1, displayName: 1, email: 1, role: 1, accountStatus: 1, departmentIds: 1, blocked: 1
     } }).sort({ username: 1 }).toArray();
-    res.json(all.map(({ username, displayName, email, role, accountStatus, departmentIds }) => ({
+    res.json(all.map(({ username, displayName, email, role, accountStatus, departmentIds, blocked }) => ({
       username, displayName: displayName || username, email: email || "", role,
-      accountStatus: accountStatus || "approved", departmentIds: departmentIds || []
+      accountStatus: accountStatus || "approved", departmentIds: departmentIds || [], blocked: blocked === true
     })));
+  }));
+  app.patch("/api/users/:username/block", authenticate, allow("comprador"), wrap(async (req, res) => {
+    if (typeof req.body?.blocked !== "boolean") throw fail(400, "Informe se a conta deve ser bloqueada.");
+    await transaction(db, async (session) => {
+      const existing = await users.findOne({ username: req.params.username }, { session });
+      if (!existing || (existing.accountStatus !== undefined && existing.accountStatus !== "approved")) throw fail(404, "Usuário aprovado não encontrado.");
+      if (existing.username === req.session.username) throw fail(400, "Não é possível bloquear a própria conta.");
+      if (existing.role === "administrador" && req.session.role !== "administrador") throw fail(403, "Somente administradores podem gerenciar uma conta administradora.");
+      const updated = await users.findOneAndUpdate({ username: existing.username, role: existing.role }, {
+        $set: { blocked: req.body.blocked, blockChangedBy: req.session.username, blockChangedAt: new Date() },
+        ...(req.body.blocked ? { $inc: { sessionVersion: 1 } } : {})
+      }, { session, returnDocument: "after" });
+      if (!updated) throw fail(409, "Usuário alterado. Atualize e tente novamente.");
+      if (req.body.blocked) await sessions.deleteMany({ username: existing.username }, { session });
+    });
+    res.json({ username: req.params.username, blocked: req.body.blocked });
+  }));
+  app.delete("/api/users/:username", authenticate, allow("comprador"), wrap(async (req, res) => {
+    await transaction(db, async (session) => {
+      const existing = await users.findOne({ username: req.params.username }, { session });
+      if (!existing || (existing.accountStatus !== undefined && existing.accountStatus !== "approved")) throw fail(404, "Usuário aprovado não encontrado.");
+      if (existing.username === req.session.username) throw fail(400, "Não é possível excluir a própria conta.");
+      if (existing.role === "administrador" && req.session.role !== "administrador") throw fail(403, "Somente administradores podem gerenciar uma conta administradora.");
+      const deleted = await users.deleteOne({ username: existing.username, role: existing.role }, { session });
+      if (!deleted.deletedCount) throw fail(409, "Usuário alterado. Atualize e tente novamente.");
+      await users.insertOne({ username: existing.username, accountStatus: "deleted", deletedAt: new Date(), deletedBy: req.session.username }, { session });
+      await sessions.deleteMany({ username: existing.username }, { session });
+      await passwordResetRequests.deleteMany({ username: existing.username }, { session });
+    });
+    res.status(204).end();
   }));
   app.patch("/api/users/:username", authenticate, allow("comprador"), wrap(async (req, res) => {
     const body = req.body || {};
+    const hasDisplayName = Object.hasOwn(body, "displayName");
     const hasEmail = Object.hasOwn(body, "email");
     const hasRole = Object.hasOwn(body, "role");
     const hasDepartments = Object.hasOwn(body, "departmentIds");
-    if (!hasEmail && !hasRole && !hasDepartments) throw fail(400, "Informe ao menos um campo para atualizar.");
+    if (!hasDisplayName && !hasEmail && !hasRole && !hasDepartments) throw fail(400, "Informe ao menos um campo para atualizar.");
+    if (hasDisplayName && (typeof body.displayName !== "string" ||
+        body.displayName.trim().length < 2 || body.displayName.trim().length > 120)) {
+      throw fail(400, "Informe o nome ou razão social com 2 a 120 caracteres.");
+    }
     const email = hasEmail ? normalizeEmail(body.email) : "";
 
     let updated;
     try {
       updated = await transaction(db, async (session) => {
         const existing = await users.findOne({ username: req.params.username }, { session });
-        if (!existing) throw fail(404, "Usuário não encontrado.");
+        if (!existing || existing.accountStatus === "deleted") throw fail(404, "Usuário não encontrado.");
+        if (hasDisplayName && existing.role === "administrador" && req.session.role !== "administrador") {
+          throw fail(403, "Somente administradores podem alterar o nome de um administrador.");
+        }
         if (hasEmail && existing.role === "administrador" && req.session.role !== "administrador") {
           throw fail(403, "Somente administradores podem alterar o e-mail de um administrador.");
         }
 
         const fields = {};
         const unset = {};
+        if (hasDisplayName) Object.assign(fields, {
+          displayName: body.displayName.trim(), displayNameChangedBy: req.session.username, displayNameChangedAt: new Date()
+        });
         if (hasEmail) {
           const emailChanged = email !== (existing.emailKey || existing.email || "");
           const other = await users.findOne({ emailKey: email }, { session });
@@ -427,14 +482,14 @@ function createApp(db, origins, trustProxy = 0) {
     }
 
     res.json({
-      username: updated.username, email: updated.email || "", role: updated.role,
+      username: updated.username, displayName: updated.displayName || updated.username, email: updated.email || "", role: updated.role,
       departmentIds: updated.departmentIds || []
     });
   }));
   app.patch("/api/users/:username/email", authenticate, allow("comprador"), wrap(async (req, res) => {
     const email = normalizeEmail(req.body?.email);
     const existing = await users.findOne({ username: req.params.username });
-    if (!existing) throw fail(404, "Usuário não encontrado.");
+    if (!existing || existing.accountStatus === "deleted") throw fail(404, "Usuário não encontrado.");
     if (existing.role === "administrador" && req.session.role !== "administrador") throw fail(403, "Somente administradores podem alterar o e-mail de um administrador.");
     let updated;
     try {
@@ -459,7 +514,7 @@ function createApp(db, origins, trustProxy = 0) {
   app.patch("/api/users/:username/role", authenticate, allow("comprador"), wrap(async (req, res) => {
     const { role, departmentIds } = req.body || {};
     const existing = await users.findOne({ username: req.params.username });
-    if (!existing) throw fail(404, "Usuário não encontrado.");
+    if (!existing || existing.accountStatus === "deleted") throw fail(404, "Usuário não encontrado.");
     if (existing.role === "administrador" && req.session.role !== "administrador") {
       throw fail(403, "Somente administradores podem alterar o perfil de um administrador.");
     }
@@ -874,7 +929,15 @@ function createApp(db, origins, trustProxy = 0) {
         throw fail(400, "Informe o tipo e o número da AF ou OS para este pedido.");
       }
       if (current.tenderId) Object.assign(order.fields, await catalogs.validateOrder(order.fields, req.body, req.session, session, current));
-      else if (req.body.tenderId || req.body.departmentId) throw fail(400, "Pedidos antigos não podem ser vinculados nesta edição.");
+      else if (req.body.tenderId || (req.body.departmentId !== undefined && !issuedDocument)) {
+        throw fail(400, "Pedidos antigos não podem ser vinculados nesta edição.");
+      } else if (req.body.departmentId !== undefined) {
+        validateDepartmentIds([req.body.departmentId]);
+        await reserveDepartments(db, [req.body.departmentId], session);
+        const department = await db.collection("departments").findOne({ id: req.body.departmentId }, { session });
+        if (!department) throw fail(400, "Departamento não encontrado.");
+        Object.assign(order.fields, { departmentId: department.id, departmentName: department.name });
+      }
       if (issuedDocument) {
         current.itens.forEach((item, index) => { order.fields.itens[index].descricao = item.descricao; });
       }
@@ -956,11 +1019,7 @@ function createApp(db, origins, trustProxy = 0) {
       if (current.dispensaId && (!current.identificado || current.tipo_documento !== "AF")) {
         throw fail(409, "Somente AFs identificadas geradas por dispensa podem ser excluídas nesta operação.");
       }
-      if ((current.itens || []).some((item) => Number(item.quantidade_entregue || 0) !== 0) ||
-          await db.collection("invoices").findOne({ orderId: current.id }, { session }) ||
-          (current.cancelamentos || []).length || await db.collection("cancellationAttachments").findOne({ orderId: current.id }, { session })) {
-        throw fail(409, "Pedidos com entregas, notas fiscais ou histórico de cancelamento não podem ser excluídos.");
-      }
+      await assertOrderDeletable(db, current, session);
       if (current.dispensaId) {
         const parent = await orders.findOne({ id: current.dispensaId, origem: "dispensa" }, { session });
         if (!parent) throw fail(409, "Dispensa vinculada não encontrada. Atualize a página.");
