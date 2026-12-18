@@ -16,6 +16,7 @@ const { mountSuppliers, supplierContactFields } = require("./suppliers");
 const { reserveRecord, deletionBlockers } = require("./catalog-links");
 const { mountExemptions } = require("./exemptions");
 const { assertOrderDeletable } = require("./order-deletion");
+const { normalizeFilename, safeFilename, contentDisposition } = require("./filenames");
 const { mountImports } = require("./imports");
 const { eventFields, followKey, participationUpdate, mountNotifications } = require("./notifications");
 const { normalizeEmail, mountPasswordReset } = require("./password-reset");
@@ -1356,7 +1357,7 @@ function createApp(db, origins, trustProxy = 0) {
   app.get("/api/orders/:id/invoices", authenticate, wrap(async (req, res) => {
     if (!await accessibleOrder(req)) return res.status(404).json({ error: "Pedido não encontrado." });
     const list = await invoices.find({ orderId: req.params.id }, { projection: { data: 0 } }).sort({ createdAt: -1 }).toArray();
-    res.json(list.map((invoice) => ({ id: invoice._id.toString(), filename: invoice.filename, numero: invoice.numero, createdAt: invoice.createdAt, autor: invoice.autor })));
+    res.json(list.map((invoice) => ({ id: invoice._id.toString(), filename: normalizeFilename(invoice.filename), numero: invoice.numero, createdAt: invoice.createdAt, autor: invoice.autor })));
   }));
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 1, fieldSize: 1024 } });
   const issuedDocuments = db.collection("issuedDocuments");
@@ -1365,13 +1366,13 @@ function createApp(db, origins, trustProxy = 0) {
   app.get("/api/orders/:id/issued-document", authenticate, wrap(async (req, res) => {
     if (!isIssuedDocument(await accessibleOrder(req))) throw fail(404, "AF/OS não encontrada.");
     const file = await issuedDocuments.findOne({ _id: req.params.id }, { projection: { data: 0 } });
-    res.json(file ? { filename: file.filename, createdAt: file.createdAt } : null);
+    res.json(file ? { filename: normalizeFilename(file.filename), createdAt: file.createdAt } : null);
   }));
   app.get("/api/orders/:id/issued-document/file", authenticate, wrap(async (req, res) => {
     if (!isIssuedDocument(await accessibleOrder(req))) throw fail(404, "AF/OS não encontrada.");
     const file = await issuedDocuments.findOne({ _id: req.params.id });
     if (!file) throw fail(404, "Documento não encontrado.");
-    res.set({ "Content-Type": "application/pdf", "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff" })
+    res.set({ "Content-Type": "application/pdf", "Content-Disposition": contentDisposition("inline", normalizeFilename(file.filename)), "X-Content-Type-Options": "nosniff" })
       .send(Buffer.isBuffer(file.data) ? file.data : file.data.value(true));
   }));
   app.post("/api/orders/:id/issued-document", authenticate, allow("comprador"), wrap(async (req, res, next) => {
@@ -1382,7 +1383,7 @@ function createApp(db, origins, trustProxy = 0) {
     if (!file || !/\.pdf$/i.test(file.originalname) || file.buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
       throw fail(400, "Envie um arquivo PDF válido.");
     }
-    const filename = file.originalname.replace(/[\x00-\x1f\x7f/\\]/g, "_").slice(-120);
+    const filename = safeFilename(file.originalname);
     try {
       await transaction(db, async (session) => {
         const current = await orders.findOne({ id: req.params.id }, { session });
@@ -1424,7 +1425,7 @@ function createApp(db, origins, trustProxy = 0) {
     if (!await accessibleOrder(req)) throw fail(404, "Pedido não encontrado.");
     const filter = { orderId: req.params.id, ...(req.session.role === "fornecedor" ? { supplierCode: req.session.supplierCode } : {}) };
     const list = await cancellationAttachments.find(filter, { projection: { data: 0 } }).sort({ createdAt: -1 }).toArray();
-    res.json(list.map((item) => ({ id: item._id.toString(), cancellationId: item.cancellationId, filename: item.filename, createdAt: item.createdAt })));
+    res.json(list.map((item) => ({ id: item._id.toString(), cancellationId: item.cancellationId, filename: normalizeFilename(item.filename), createdAt: item.createdAt })));
   }));
   app.post("/api/orders/:id/cancellations/:cancellationId/attachments", authenticate, allow("fornecedor"), wrap(async (req, res, next) => {
     const order = await accessibleOrder(req);
@@ -1437,7 +1438,7 @@ function createApp(db, origins, trustProxy = 0) {
     if (!file || !/\.pdf$/i.test(file.originalname) || file.buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
       throw fail(400, "Envie um ofício em PDF válido.");
     }
-    const filename = file.originalname.replace(/[\x00-\x1f\x7f/\\]/g, "_").slice(-120);
+    const filename = safeFilename(file.originalname);
     const result = await transaction(db, async (session) => {
       const filter = { id: req.params.id, codigo_fornecedor: req.session.supplierCode, status: released };
       const current = await orders.findOne(filter, { session });
@@ -1460,7 +1461,7 @@ function createApp(db, origins, trustProxy = 0) {
       ...(req.session.role === "fornecedor" ? { supplierCode: req.session.supplierCode } : {}) };
     const attachment = await cancellationAttachments.findOne(filter);
     if (!attachment) throw fail(404, "Ofício não encontrado.");
-    res.set({ "Content-Type": "application/octet-stream", "Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff" })
+    res.set({ "Content-Type": "application/octet-stream", "Content-Disposition": contentDisposition("attachment", normalizeFilename(attachment.filename)), "X-Content-Type-Options": "nosniff" })
       .send(Buffer.isBuffer(attachment.data) ? attachment.data : attachment.data.value(true));
   }));
   app.post("/api/orders/:id/invoices", authenticate, allow("fornecedor"), wrap(async (req, res, next) => {
@@ -1471,7 +1472,7 @@ function createApp(db, origins, trustProxy = 0) {
     if (!file || !/\.(pdf|xml)$/i.test(file.originalname)) return res.status(400).json({ error: "Envie um arquivo PDF ou XML." });
     const numero = typeof req.body.numero === "string" ? req.body.numero.trim() : "";
     if (!numero || numero.length > 50 || /[\x00-\x1f\x7f]/.test(numero)) return res.status(400).json({ error: "Informe o número da nota fiscal com até 50 caracteres." });
-    const filename = file.originalname.replace(/[\x00-\x1f\x7f/\\]/g, "_").slice(-120);
+    const filename = safeFilename(file.originalname);
     const result = await transaction(db, async (session) => {
       const updated = await orders.updateOne(
         { id: req.params.id, codigo_fornecedor: req.session.supplierCode, status: released },
@@ -1493,7 +1494,7 @@ function createApp(db, origins, trustProxy = 0) {
     const invoice = await invoices.findOne({ _id: new ObjectId(req.params.invoiceId), orderId: req.params.id });
     if (!invoice) return res.status(404).json({ error: "Nota fiscal não encontrada." });
     res.set({
-      "Content-Type": "application/octet-stream", "Content-Disposition": "attachment",
+      "Content-Type": "application/octet-stream", "Content-Disposition": contentDisposition("attachment", normalizeFilename(invoice.filename)),
       "X-Content-Type-Options": "nosniff"
     }).send(Buffer.isBuffer(invoice.data) ? invoice.data : invoice.data.value(true));
   }));

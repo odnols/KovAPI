@@ -9,6 +9,7 @@ const { fail, transaction, reserveDepartments } = require("./departments");
 const { eventFields, followKey, participationUpdate } = require("./notifications");
 const { saveDraft, closeFormalization } = require("./formalization");
 const { assertOrderDeletable } = require("./order-deletion");
+const { normalizeFilename, safeFilename, contentDisposition } = require("./filenames");
 
 function mountExemptions(app, db, authenticate, allow, wrap) {
   const orders = db.collection("orders");
@@ -63,7 +64,7 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
       if (!file || !/\.pdf$/i.test(file.originalname) || file.buffer.subarray(0, 5).toString("ascii") !== "%PDF-") {
         throw fail(400, "Anexe os três documentos em PDF válido.");
       }
-      return { type, filename: file.originalname.replace(/[\x00-\x1f\x7f/\\]/g, "_").slice(-120), data: file.buffer };
+      return { type, filename: safeFilename(file.originalname), data: file.buffer };
     });
     if (!input || typeof input.departmentId !== "string" ||
         (req.session.role === "solicitador" && !req.session.departmentIds.includes(input.departmentId))) {
@@ -144,7 +145,7 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
     const order = await orders.findOne({ id: req.params.id, origem: "dispensa", ...visible(req.session) });
     if (!order) throw fail(404, "Dispensa não encontrada.");
     const files = await documents.find({ orderId: order.id }, { projection: { data: 0, _id: 0 } }).toArray();
-    res.json(files.map(({ type, filename }) => ({ type, filename })));
+    res.json(files.map(({ type, filename }) => ({ type, filename: normalizeFilename(filename) })));
   }));
   app.delete("/api/exemptions/:id", authenticate, allow("comprador"), wrap(async (req, res) => {
     const { versao } = req.body || {};
@@ -169,7 +170,7 @@ function mountExemptions(app, db, authenticate, allow, wrap) {
     if (!order || !types.includes(req.params.type)) throw fail(404, "Documento não encontrado.");
     const file = await documents.findOne({ orderId: order.id, type: req.params.type });
     if (!file) throw fail(404, "Documento não encontrado.");
-    res.set({ "Content-Type": "application/octet-stream", "Content-Disposition": "attachment", "X-Content-Type-Options": "nosniff" })
+    res.set({ "Content-Type": "application/octet-stream", "Content-Disposition": contentDisposition("attachment", normalizeFilename(file.filename)), "X-Content-Type-Options": "nosniff" })
       .send(Buffer.isBuffer(file.data) ? file.data : file.data.value(true));
   }));
   app.patch("/api/exemptions/:id/decision", authenticate, allow("comprador"), wrap(async (req, res) => {

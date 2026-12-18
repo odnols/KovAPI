@@ -125,3 +125,7 @@ Novas mensagens registram o usuário, seu nome e perfil no momento do envio. Men
 ## Testes
 
 Execute `npm test`. Para incluir os testes de persistência e concorrência, defina `TEST_MONGODB_URI` apontando para um replica set MongoDB de teste isolado; os testes criam e removem bancos temporários próprios.
+
+### Nomes de anexos e codificação
+
+Os nomes de arquivos recebidos por multipart são normalizados para UTF-8 antes de serem armazenados. Na leitura, nomes antigos com mojibake reconhecível também são corrigidos na resposta, sem renomear os arquivos físicos nem alterar os documentos binários já armazenados. Os downloads enviam `Content-Disposition` com `filename*` em UTF-8.
